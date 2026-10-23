@@ -9,6 +9,7 @@ import { disconnect, finishCallback, holdsSession } from '../../lib/spaces'
 import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { Overview } from './Overview'
+import { Profile } from './Profile'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -19,6 +20,7 @@ import { SignUp } from './SignUp'
 
 const NAV = [
   { to: '/account', label: 'Overview' },
+  { to: '/account/profile', label: 'Profile' },
   { to: '/account/identity', label: 'Handle and email' },
   { to: '/account/security', label: 'Security' },
   { to: '/account/repo', label: 'Repository' },
@@ -56,6 +58,7 @@ function SignedIn({ p }: { p: string }) {
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
+  else if (p === '/account/profile') page = <Profile />
   else if (p === '/account/identity') page = <Identity />
   else if (p === '/account/security') page = <Security />
   else if (p === '/account/repo') page = <Collections />

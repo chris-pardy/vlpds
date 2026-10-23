@@ -147,6 +147,24 @@ export async function acall<T = any>(nsid: string, o: CallOpts = {}): Promise<T>
   }
 }
 
+/** Uploads bytes as the signed-in account (com.atproto.repo.uploadBlob); refreshes once on expiry. */
+export async function auploadBlob(data: Blob): Promise<{ blob: unknown }> {
+  const send = () =>
+    fetch('/xrpc/com.atproto.repo.uploadBlob', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${session!.accessJwt}`, 'Content-Type': data.type || 'application/octet-stream' },
+      body: data,
+    }).then(parse)
+  if (!session) throw new XrpcError(401, 'AuthenticationRequired', 'Sign in first')
+  try {
+    return await send()
+  } catch (e) {
+    if (!expired(e)) throw e
+    await refresh()
+    return send()
+  }
+}
+
 export async function signOut() {
   const s = session
   setSession(null)
