@@ -1834,3 +1834,42 @@ async fn signup_forms_suggest_a_friendly_handle() {
     let (_, _, html) = Browser::default().authorize(&plain, &f, &ru).await;
     assert_eq!(handle_value(&html), "", "{html}");
 }
+
+// ---------------------------------------------------------------- provider= on the authorize URL
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn provider_on_the_authorize_url_skips_the_sign_in_page() {
+    let Setup { s, idp, acct } = setup(json!({})).await;
+    let mut b = Browser::default();
+    link(&s, &mut b, &acct).await;
+
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let p = pkce();
+    let mut b2 = Browser::default();
+    let ru = f.request_uri(&s, &p, "jump").await;
+    // straight to the provider's start, as its button would
+    let (st, h, body) = b2.get(&s, &format!("{}&provider=example", f.authorize_url(&s, &ru))).await;
+    assert_eq!(st, 303, "{body}");
+    let start = location(&h);
+    assert_eq!(
+        start,
+        format!(
+            "/oauth/federated/start?provider=example&request_uri={}",
+            vlpds::oauth::util::encode_uri_component(&ru)
+        )
+    );
+    // and on through the provider to consent and tokens
+    let (st, _, html) = through_idp(&s, &mut b2, &start).await;
+    assert_eq!(st, 200, "{html}");
+    let t = consent_and_token(&s, &mut b2, &f, &p, &ru, &html, &acct.did).await;
+    let r = xrpc_dpop(&s, &key, &t.access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!((r.status, &r.body["did"]), (200, &json!(acct.did)), "{}", r.body);
+
+    // a provider that isn't offered is ignored: the sign-in page as usual
+    let ru = f.request_uri(&s, &pkce(), "unknown").await;
+    let (st, _, html) = Browser::default().get(&s, &format!("{}&provider=nope", f.authorize_url(&s, &ru))).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("name=\"identifier\""), "{html}");
+    let _ = idp;
+}

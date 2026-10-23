@@ -1148,6 +1148,24 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         Some("sign-in") => return login_page(&app, &flow, &hint, None, StatusCode::OK),
         _ => {}
     }
+    // provider={id}: the client already knows the user signs in with that
+    // provider (its own "Sign in with …" button), so skip this page for the
+    // provider's start, as its button here would. An unknown id is ignored.
+    if let Some(id) = q.get("provider").filter(|_| params.prompt.as_deref() != Some("none")) {
+        if super::federated::offered(&app).iter().any(|p| &p.id == id) {
+            let mut r = redirect_to(&format!(
+                "/oauth/federated/start?provider={}&request_uri={}",
+                ou::encode_uri_component(id),
+                ou::encode_uri_component(&flow.uri)
+            ));
+            // the request is bound to this browser now: the start checks it
+            if flow.new_cookie {
+                r.headers_mut().insert(header::SET_COOKIE, device_cookie(&app, &flow.device));
+            }
+            r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return r;
+        }
+    }
     match params.prompt.as_deref() {
         Some("none") => {
             let chosen = match (&hinted, accounts.len()) {
