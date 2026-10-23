@@ -1144,7 +1144,7 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
     let hinted = accounts.iter().find(|(d, h)| !hint.is_empty() && (hint == *d || hint == *h)).cloned();
     // the sign-in <-> sign-up links between the two pages
     match q.get("screen").map(String::as_str) {
-        Some("sign-up") => return signup_page(&app, &flow, &SignupValues::default(), None, StatusCode::OK),
+        Some("sign-up") => return signup_page(&app, &flow, &new_signup(&app).await, None, StatusCode::OK),
         Some("sign-in") => return login_page(&app, &flow, &hint, None, StatusCode::OK),
         _ => {}
     }
@@ -1168,7 +1168,7 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         }
         Some("login") => login_page(&app, &flow, &hint, None, StatusCode::OK),
         // prompt=create: the sign-up page (which links to sign-in)
-        Some("create") => signup_page(&app, &flow, &SignupValues::default(), None, StatusCode::OK),
+        Some("create") => signup_page(&app, &flow, &new_signup(&app).await, None, StatusCode::OK),
         Some("select_account") if !accounts.is_empty() => chooser_page(&app, &flow, &accounts),
         _ => {
             if let Some((did, _)) = hinted {
@@ -1791,6 +1791,11 @@ pub(super) struct SignupValues {
     pub domain: String,
     pub email: String,
     pub invite_code: String,
+}
+
+/// A fresh sign-up form: the handle filled in under `--suggest-signup-handle`.
+async fn new_signup(app: &App) -> SignupValues {
+    SignupValues { handle: super::server::suggested_signup_handle(app).await, ..Default::default() }
 }
 
 fn signup_page(app: &App, flow: &Flow, v: &SignupValues, error: Option<&str>, status: StatusCode) -> Response {

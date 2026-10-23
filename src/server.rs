@@ -114,6 +114,9 @@ pub struct Config {
     /// Default: registration off, which only dev mode accepts.
     pub plc: crate::plc::PlcConfig,
     pub invite_required: bool,
+    /// Fill in sign-up forms with a random available handle
+    /// (`brave-otter-42`) the person can keep or change.
+    pub suggest_signup_handle: bool,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -334,6 +337,7 @@ impl Default for Config {
             plc_url: crate::plc::DEFAULT_PLC_URL.into(),
             plc: Default::default(),
             invite_required: false,
+            suggest_signup_handle: false,
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

@@ -745,6 +745,11 @@ struct Args {
     /// Require an invite code for createAccount.
     #[arg(long, env = "VLPDS_INVITE_REQUIRED")]
     invite_required: bool,
+    /// Fill in the sign-up forms (the OAuth page's and a sign-in provider's)
+    /// with a random available handle, like `brave-otter-42`, that the
+    /// person can keep or change.
+    #[arg(long, env = "VLPDS_SUGGEST_SIGNUP_HANDLE")]
+    suggest_signup_handle: bool,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1638,6 +1643,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         plc_url: args.plc_url.clone(),
         plc: plc_config(&args)?,
         invite_required: args.invite_required,
+        suggest_signup_handle: args.suggest_signup_handle,
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()

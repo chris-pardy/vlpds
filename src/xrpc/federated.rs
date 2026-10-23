@@ -1024,7 +1024,7 @@ async fn signup_ticket(
         Err(e) => return page(app, e.status, &e.message),
     }
     let v = super::oauth::SignupValues {
-        handle: String::new(),
+        handle: super::server::suggested_signup_handle(app).await,
         domain: String::new(),
         email: id.email.clone().unwrap_or_default(),
         invite_code: String::new(),

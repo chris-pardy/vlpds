@@ -1778,3 +1778,59 @@ async fn the_step_up_keeps_its_return_through_the_second_factor() {
     assert_eq!((st, location(&h)), (303, methods_return(&acct.did)), "{body}");
     let _ = idp;
 }
+
+// ---------------------------------------------------------------- suggested handles
+
+/// The handle field's value on a sign-up form.
+fn handle_value(html: &str) -> String {
+    let i = html.find("id=\"handle\"").expect("a handle field");
+    let v = &html[i..];
+    let v = &v[v.find("value=\"").unwrap() + 7..];
+    v[..v.find('"').unwrap()].to_string()
+}
+
+fn friendly(label: &str) -> bool {
+    let parts: Vec<&str> = label.split('-').collect();
+    parts.len() == 3
+        && parts[..2].iter().all(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
+        && parts[2].len() == 2
+        && parts[2].chars().all(|c| c.is_ascii_digit())
+        && label.len() <= 18
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signup_forms_suggest_a_friendly_handle() {
+    let s = spawn_with(|c| c.suggest_signup_handle = true).await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    idp.state.lock().email = Some("suggested@example.com".into());
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let p = pkce();
+    let mut b = Browser::default();
+    let (ru, (st, _, html)) = oauth_via_provider(&s, &mut b, &f, &p).await;
+    assert_eq!(st, 200, "{html}");
+    let label = handle_value(&html);
+    assert!(friendly(&label), "{label}");
+    // the suggestion is only a starting value: keep it ...
+    let (st, _, consent) = post_signup(&s, &mut b, &html, &label, "suggested@example.com", "").await;
+    assert_eq!(st, 200, "{consent}");
+    let did = hidden_field(&consent, "did").expect("consent names the new account");
+    let t = consent_and_token(&s, &mut b, &f, &p, &ru, &consent, &did).await;
+    let sess = session_of(&s, &key, &t).await;
+    assert_eq!(sess["handle"], json!(format!("{label}.vlpds.test")), "{sess}");
+
+    // the OAuth page's own sign-up form (prompt=create) too
+    let f = Flow::loopback("atproto", &key).with("prompt", "create");
+    let ru = f.request_uri(&s, &pkce(), "create").await;
+    let (st, _, html) = Browser::default().authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    let other = handle_value(&html);
+    assert!(friendly(&other), "{other}");
+
+    // off by default: an empty field
+    let plain = spawn().await;
+    let ru = f.request_uri(&plain, &pkce(), "create").await;
+    let (_, _, html) = Browser::default().authorize(&plain, &f, &ru).await;
+    assert_eq!(handle_value(&html), "", "{html}");
+}

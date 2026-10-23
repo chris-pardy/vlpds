@@ -3397,6 +3397,44 @@ async fn handle_available(app: &App, handle: &str) -> XResult<bool> {
     Ok(app.resolve_handle(handle).await?.is_none())
 }
 
+const HANDLE_ADJECTIVES: &[&str] = &[
+    "amber", "bold", "brave", "bright", "brisk", "calm", "clever", "cosmic", "cozy", "crisp", "daring", "dusky",
+    "eager", "fancy", "fuzzy", "gentle", "giddy", "golden", "happy", "hidden", "jolly", "keen", "lively", "lucky",
+    "mellow", "merry", "mighty", "misty", "nimble", "noble", "plucky", "proud", "quick", "quiet", "rapid", "rosy",
+    "rustic", "shiny", "silver", "sleepy", "snowy", "sonic", "spry", "steady", "sunny", "swift", "tidy", "witty",
+];
+
+const HANDLE_NOUNS: &[&str] = &[
+    "badger", "beacon", "bison", "comet", "cactus", "falcon", "fern", "finch", "fox", "gecko", "harbor", "heron",
+    "koala", "lark", "lemur", "lotus", "lynx", "maple", "meadow", "moose", "moth", "narwal", "newt", "orbit", "otter",
+    "owl", "panda", "pebble", "pixel", "quokka", "raven", "river", "rocket", "sparrow", "spruce", "squid", "summit",
+    "tiger", "toucan", "turtle", "walrus", "willow", "wombat", "yak", "zebra", "acorn", "aspen", "puffin",
+];
+
+/// The first label of a random, available handle under the primary, like
+/// `brave-otter-42`, to fill in a sign-up form (`--suggest-signup-handle`).
+/// Empty when the flag is off or a few tries found none free.
+pub(super) async fn suggested_signup_handle(app: &App) -> String {
+    if !app.config.suggest_signup_handle {
+        return String::new();
+    }
+    for _ in 0..8 {
+        // the rng isn't Send, so it's gone before the await
+        let label = {
+            use rand::Rng;
+            let mut rng = rand::thread_rng();
+            let adj = HANDLE_ADJECTIVES[rng.gen_range(0..HANDLE_ADJECTIVES.len())];
+            let noun = HANDLE_NOUNS[rng.gen_range(0..HANDLE_NOUNS.len())];
+            format!("{adj}-{noun}-{}", rng.gen_range(10..100))
+        };
+        let handle = format!("{label}.{}", app.handle_domains.primary());
+        if matches!(handle_available(app, &handle).await, Ok(true)) {
+            return label;
+        }
+    }
+    String::new()
+}
+
 async fn check_handle_availability(State(app): AppState, Query(q): Query<HandleAvailabilityQ>) -> XResult<Json<J>> {
     if let Some(e) = q.email.as_deref().filter(|e| !e.is_empty()) {
         if !valid_email(&e.to_ascii_lowercase()) {
