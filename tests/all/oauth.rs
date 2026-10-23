@@ -2208,3 +2208,52 @@ async fn trusted_browser_skips_the_second_factor() {
     let html = password_step(&s, &mut b, &f, &acct).await;
     assert!(html.contains("name=\"code\""), "trust survived a password change: {html}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bare_name_or_an_email_signs_in() {
+    let s = spawn().await;
+    let acct = create_account(&s, "bare").await;
+    let label = acct.handle.split('.').next().unwrap().to_string();
+    let key = DpopKey::new();
+
+    // login_hint may be an account's email: the sign-in page starts with it
+    let f = Flow::loopback("atproto", &key).with("login_hint", "bare@example.com");
+    let ru = f.request_uri(&s, &pkce(), "email").await;
+    let (st, _, html) = Browser::default().authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("name=\"identifier\" value=\"bare@example.com\""), "{html}");
+    // ... but not something that is neither
+    let f = Flow::loopback("atproto", &key).with("login_hint", "bare@");
+    assert_eq!(f.par(&s, &pkce(), "x").await.body["error"], "invalid_request");
+
+    // a bare name is a handle under the primary domain: as login_hint ...
+    let f = Flow::loopback("atproto", &key).with("login_hint", &label);
+    let ru = f.request_uri(&s, &pkce(), "bare").await;
+    let mut b = Browser::default();
+    let (st, _, html) = b.authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains(&format!("name=\"identifier\" value=\"{}\"", acct.handle)), "{html}");
+    // ... typed on the sign-in page ...
+    let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&html), &label, PASSWORD).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Authorize access") && html.contains(&acct.handle), "{html}");
+    // ... and to createSession
+    let r = s
+        .http
+        .post(format!("{}/xrpc/com.atproto.server.createSession", s.base))
+        .json(&json!({"identifier": label, "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.json::<J>().await.unwrap()["did"], json!(acct.did));
+    // a bare name nobody has is just unknown
+    let r = s
+        .http
+        .post(format!("{}/xrpc/com.atproto.server.createSession", s.base))
+        .json(&json!({"identifier": "nobody-here", "password": PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+}

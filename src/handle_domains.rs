@@ -99,6 +99,16 @@ impl HandleDomains {
         &self.primary
     }
 
+    /// A sign-in identifier with a bare name (one label: no dot, no `@`, not
+    /// a DID) read as a handle under the primary, so `alice` is
+    /// `alice.{primary}`. Anything else is returned unchanged.
+    pub fn qualify(&self, ident: &str) -> String {
+        if ident.is_empty() || ident.contains('.') || ident.contains('@') || ident.starts_with("did:") {
+            return ident.to_string();
+        }
+        format!("{ident}.{}", self.primary)
+    }
+
     /// The primary, then the extras in the order they were added.
     pub fn list(&self) -> Vec<Added> {
         let mut out = vec![Added { domain: self.primary.clone(), added_at: None, added_by: None }];
@@ -370,6 +380,17 @@ mod tests {
         };
         d.install(doc, None);
         d
+    }
+
+    #[test]
+    fn qualify_reads_a_bare_name_under_the_primary() {
+        let d = with(&["example.org"]);
+        assert_eq!(d.qualify("alice"), "alice.pds.test");
+        assert_eq!(d.qualify("alice.example.org"), "alice.example.org");
+        assert_eq!(d.qualify("alice.bsky.social"), "alice.bsky.social");
+        assert_eq!(d.qualify("alice@example.org"), "alice@example.org");
+        assert_eq!(d.qualify("did:plc:abc"), "did:plc:abc");
+        assert_eq!(d.qualify(""), "");
     }
 
     #[test]

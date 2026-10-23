@@ -105,10 +105,7 @@ pub async fn resolve_identifier(app: &App, ident: &str) -> Option<String> {
     if ident.contains('@') {
         return super::server::did_by_email(app, &ident).await.ok().flatten();
     }
-    if !ident.contains('.') {
-        return None;
-    }
-    app.resolve_handle(&ident).await.ok().flatten()
+    app.resolve_handle(&app.handle_domains.qualify(&ident)).await.ok().flatten()
 }
 
 /// For `crate::forward`; None: any node.
@@ -552,8 +549,9 @@ async fn validate_authorization_request(
     let login_hint = match g("login_hint") {
         Some(h) => {
             let h = h.to_lowercase();
-            let h = h.strip_prefix('@').unwrap_or(&h).to_string();
-            if !is_atproto_did(&h) && !vlatproto::syntax::valid_handle(&h) {
+            let h = app.handle_domains.qualify(h.strip_prefix('@').unwrap_or(&h));
+            // a DID, a handle (a bare name is one here), or an account's email
+            if !is_atproto_did(&h) && !vlatproto::syntax::valid_handle(&h) && !super::server::valid_email(&h) {
                 return Err(OAuthError::invalid_request(&format!("Invalid login_hint \"{h}\"")));
             }
             Some(h)

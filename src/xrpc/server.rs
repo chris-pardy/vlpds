@@ -1821,7 +1821,7 @@ struct CreateSessionIn {
 /// shard is an error, not Ok(None), so a client retries instead of being
 /// told its credentials are wrong.
 pub(super) async fn login_account(app: &App, identifier: &str) -> XResult<Option<Account>> {
-    let ident = identifier.trim().to_ascii_lowercase();
+    let ident = app.handle_domains.qualify(&identifier.trim().to_ascii_lowercase());
     let did = if ident.contains('@') {
         match did_by_email(app, &ident).await? {
             Some(d) => d,
