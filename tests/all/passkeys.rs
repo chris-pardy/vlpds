@@ -1091,3 +1091,250 @@ async fn flagged_passkeys_point_to_recovery_codes() {
     let j: J = r.json().await.unwrap();
     assert_eq!(j["error"], json!("PasskeyFlagged"), "{j}");
 }
+
+// ---------------------------------------------------------------- sign-up with a passkey
+
+/// `--signup-methods` (and a suggested handle).
+async fn signup_methods_srv(f: impl FnOnce(&mut vlpds::server::Config)) -> o::Srv {
+    o::spawn_with(|c| {
+        c.signup_methods = true;
+        c.suggest_signup_handle = true;
+        f(c);
+    })
+    .await
+}
+
+/// The sign-up page (prompt=create) and its "Create with a passkey" post:
+/// (request_uri, the page after it).
+async fn passkey_step(
+    s: &o::Srv,
+    b: &mut o::Browser,
+    f: &o::Flow<'_>,
+    p: &o::Pkce,
+    label: &str,
+    email: &str,
+) -> (String, o::Page) {
+    let ru = f.request_uri(s, p, "pks").await;
+    let (st, h, html) = b.authorize(s, f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("id=\"su\"") && html.contains("Create with a passkey"), "{html}");
+    assert!(html.contains("<summary>Or use a password</summary>"), "{html}");
+    assert!(h.get("content-security-policy").unwrap().to_str().unwrap().contains("script-src 'sha256-"));
+    let csrf = o::csrf_of(&html);
+    let pairs =
+        [("request_uri", ru.as_str()), ("csrf", &csrf), ("method", "passkey"), ("handle", label), ("email", email)];
+    let page = b.post(s, "/oauth/authorize/sign-up", &pairs).await;
+    (ru, page)
+}
+
+/// What the passkey step's script hands `navigator.credentials.create`.
+fn creation_options(html: &str) -> J {
+    json!({
+        "rp": {"id": attr(html, "data-rp")},
+        "user": {"id": attr(html, "data-user")},
+        "challenge": attr(html, "data-challenge"),
+    })
+}
+
+/// Posts a registration the way the passkey step's script does.
+async fn post_registration(s: &o::Srv, b: &mut o::Browser, ru: &str, html: &str, cred: &J) -> o::Page {
+    let r = &cred["response"];
+    let g = |v: &J| v.as_str().unwrap().to_string();
+    let (id, cdj, att) = (g(&cred["rawId"]), g(&r["clientDataJSON"]), g(&r["attestationObject"]));
+    let pairs = [
+        ("request_uri", ru),
+        ("csrf", &o::csrf_of(html)),
+        ("method", "passkey-finish"),
+        ("cred_id", &id),
+        ("client_data", &cdj),
+        ("attestation", &att),
+        ("transports", "internal hybrid"),
+        ("rk", "true"),
+    ];
+    b.post(s, "/oauth/authorize/sign-up", &pairs).await
+}
+
+async fn resolves(s: &o::Srv, handle: &str) -> bool {
+    let url = format!("{}/xrpc/com.atproto.identity.resolveHandle?handle={handle}", s.base);
+    s.http.get(url).send().await.unwrap().status() == 200
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oauth_passkey_signup() {
+    let s = signup_methods_srv(|_| {}).await;
+    let dk = o::DpopKey::new();
+    let f = o::Flow::loopback("atproto transition:email", &dk).with("prompt", "create");
+    let p = o::pkce();
+    let mut b = o::Browser::default();
+    let label = format!("pk{}", rand::random::<u32>() % 100000);
+    let handle = format!("{label}.vlpds.test");
+    let email = format!("{label}@example.com");
+    let (ru, (st, h, html)) = passkey_step(&s, &mut b, &f, &p, &label, &email).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Save your passkey") && html.contains(&format!("<b>@{handle}</b>")), "{html}");
+    assert!(h.get("content-security-policy").unwrap().to_str().unwrap().contains("script-src 'sha256-"));
+    // the user handle is the DID-to-be; nothing exists yet
+    let did = String::from_utf8(unb64u(&attr(&html, "data-user"))).unwrap();
+    assert!(did.starts_with("did:plc:"), "{did}");
+    assert_eq!(attr(&html, "data-algs"), "[-7,-8,-257]");
+    assert!(!resolves(&s, &handle).await);
+
+    // a passkey over another challenge (or a failed ceremony): no account
+    let mut key = SoftKey::synced(&s.base);
+    let opts = creation_options(&html);
+    let bad = key.register(&opts, &Lie { challenge: Some(b64u([7u8; 32])), ..Default::default() });
+    let (st, _, again) = post_registration(&s, &mut b, &ru, &html, &bad).await;
+    assert_eq!(st, 400, "{again}");
+    assert!(again.contains("That passkey wasn&#39;t accepted") && again.contains("Save your passkey"), "{again}");
+    assert!(!resolves(&s, &handle).await);
+    // nor a passkey that isn't discoverable
+    let cred = key.register(&creation_options(&again), &Lie::default());
+    let mut nd = cred.clone();
+    nd["clientExtensionResults"] = json!({"credProps": {"rk": false}});
+    let r = &nd["response"];
+    let (st, _, body) = b
+        .post(
+            &s,
+            "/oauth/authorize/sign-up",
+            &[
+                ("request_uri", ru.as_str()),
+                ("csrf", &o::csrf_of(&again)),
+                ("method", "passkey-finish"),
+                ("cred_id", nd["rawId"].as_str().unwrap()),
+                ("client_data", r["clientDataJSON"].as_str().unwrap()),
+                ("attestation", r["attestationObject"].as_str().unwrap()),
+                ("rk", "false"),
+            ],
+        )
+        .await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("can&#39;t sign you in by itself"), "{body}");
+    assert!(!resolves(&s, &handle).await);
+
+    // the passkey made: the account, signed in, on to consent and tokens
+    let (st, _, consent) = post_registration(&s, &mut b, &ru, &again, &cred).await;
+    assert_eq!(st, 200, "{consent}");
+    assert!(consent.contains("Authorize access") && consent.contains(&handle), "{consent}");
+    assert_eq!(o::hidden_field(&consent, "did").as_deref(), Some(did.as_str()));
+    let pairs = [("request_uri", ru.as_str()), ("csrf", &o::csrf_of(&consent)), ("did", &did), ("action", "allow")];
+    let (st, h, _) = b.post(&s, "/oauth/authorize/consent", &pairs).await;
+    assert_eq!(st, 303);
+    let (_, q) = o::location_params(&h);
+    let t = o::tokens(&o::exchange(&s, &f, &q["code"], &p, &[]).await);
+    let r = o::xrpc_dpop(&s, &dk, &t.access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!((&r.body["did"], &r.body["handle"], &r.body["email"]), (&json!(did), &json!(handle), &json!(email)));
+    assert!(resolves(&s, &handle).await);
+    // the same registration again: the request is spent
+    let (st, h, body) = post_registration(&s, &mut b, &ru, &again, &cred).await;
+    assert_eq!(st, 303, "{body}");
+    assert_eq!(o::location_params(&h).1["error"], "access_denied");
+    // no password: createSession never works
+    let r = s
+        .http
+        .post(format!("{}/xrpc/com.atproto.server.createSession", s.base))
+        .json(&json!({"identifier": handle, "password": ""}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+
+    // signed out (another browser): the passkey alone signs in
+    let f2 = o::Flow::loopback("atproto", &dk);
+    let p2 = o::pkce();
+    let ru = f2.request_uri(&s, &p2, "st").await;
+    let mut b2 = o::Browser::default();
+    let (_, _, html) = b2.authorize(&s, &f2, &ru).await;
+    let a = key.assert(&attr(&html, "data-challenge"), &Lie::default());
+    let hidden = [("request_uri", ru.as_str()), ("csrf", &o::csrf_of(&html))];
+    let (st, _, html) = post_assertion(&s, &mut b2, "/oauth/authorize/sign-in", &hidden, "passkey", &a).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Authorize access") && html.contains(&handle), "{html}");
+    let pairs = [("request_uri", ru.as_str()), ("csrf", &o::csrf_of(&html)), ("did", &did), ("action", "allow")];
+    let (_, h, _) = b2.post(&s, "/oauth/authorize/consent", &pairs).await;
+    let (_, q) = o::location_params(&h);
+    let t = o::tokens(&o::exchange(&s, &f2, &q["code"], &p2, &[]).await);
+    let r = o::xrpc_dpop(&s, &dk, &t.access, "GET", "com.atproto.server.getSession", None).await;
+    assert_eq!(r.body["did"], json!(did));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passkey_signup_checks_first_and_goes_back() {
+    let s = signup_methods_srv(|_| {}).await;
+    let dk = o::DpopKey::new();
+    let f = o::Flow::loopback("atproto", &dk).with("prompt", "create");
+    let mut b = o::Browser::default();
+    // createAccount's checks come before the passkey: a taken handle or a
+    // bad email stays on the form
+    let taken = o::create_account(&s, "pktaken").await;
+    let first = taken.handle.split('.').next().unwrap().to_string();
+    let (_, (st, _, html)) = passkey_step(&s, &mut b, &f, &o::pkce(), &first, "free@example.com").await;
+    assert_eq!(st, 400, "{html}");
+    assert!(html.contains("already taken") && html.contains("id=\"su\"") && !html.contains("data-user"), "{html}");
+    let (_, (st, _, html)) = passkey_step(&s, &mut b, &f, &o::pkce(), "pkfree1", "not-an-email").await;
+    assert_eq!(st, 400, "{html}");
+    assert!(html.contains("id=\"su\"") && !html.contains("data-user"), "{html}");
+
+    // Back from the passkey step: the form as it was, nothing created
+    let label = format!("pkb{}", rand::random::<u32>() % 100000);
+    let (ru, (st, _, step)) = passkey_step(&s, &mut b, &f, &o::pkce(), &label, "back@example.com").await;
+    assert_eq!(st, 200, "{step}");
+    let (st, _, form) = b
+        .post(&s, "/oauth/authorize/sign-up", &[("request_uri", &ru), ("csrf", &o::csrf_of(&step)), ("action", "back")])
+        .await;
+    assert_eq!(st, 200, "{form}");
+    assert!(form.contains(&format!("value=\"{label}\"")) && form.contains("value=\"back@example.com\""), "{form}");
+    let rid = vlpds::oauth::store::request_id_from_uri(&ru).unwrap().to_string();
+    let req = vlpds::oauth::store::get_request(&s.app, &rid).await.unwrap().unwrap();
+    assert!(req.passkey_signup.is_none());
+    // the step's passkey after Back: expired, no account
+    let cred = SoftKey::synced(&s.base).register(&creation_options(&step), &Lie::default());
+    let (st, _, body) = post_registration(&s, &mut b, &ru, &step, &cred).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("expired"), "{body}");
+    assert!(!resolves(&s, &format!("{label}.vlpds.test")).await);
+
+    // the password is still there
+    let pairs = [
+        ("request_uri", ru.as_str()),
+        ("csrf", &o::csrf_of(&form)),
+        ("handle", &label),
+        ("email", "back@example.com"),
+        ("password", o::PASSWORD),
+        ("action", "sign-up"),
+    ];
+    let (st, _, consent) = b.post(&s, "/oauth/authorize/sign-up", &pairs).await;
+    assert_eq!(st, 200, "{consent}");
+    assert!(consent.contains("Authorize access"), "{consent}");
+
+    // an invite is checked before the passkey too
+    let s = signup_methods_srv(|c| c.invite_required = true).await;
+    let (_, (st, _, html)) =
+        passkey_step(&s, &mut o::Browser::default(), &f, &o::pkce(), "pkinv1", "inv@example.com").await;
+    assert_eq!(st, 400, "{html}");
+    assert!(html.contains("No invite code provided"), "{html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_signup_methods_the_sign_up_page_is_as_before() {
+    let s = o::spawn().await;
+    let dk = o::DpopKey::new();
+    let f = o::Flow::loopback("atproto", &dk).with("prompt", "create");
+    let ru = f.request_uri(&s, &o::pkce(), "plain").await;
+    let mut b = o::Browser::default();
+    let (st, h, html) = b.authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(!html.contains("Create with a passkey") && !html.contains("<script"), "{html}");
+    assert!(html.contains("autocomplete=\"new-password\" minlength=\"8\" maxlength=\"256\" required"), "{html}");
+    assert!(!h.get("content-security-policy").unwrap().to_str().unwrap().contains("script-src"));
+    // a passkey post is just a sign-up without a password
+    let pairs = [
+        ("request_uri", ru.as_str()),
+        ("csrf", &o::csrf_of(&html)),
+        ("method", "passkey"),
+        ("handle", "pkoff1"),
+        ("email", "off@example.com"),
+    ];
+    let (st, _, html) = b.post(&s, "/oauth/authorize/sign-up", &pairs).await;
+    assert_eq!(st, 400, "{html}");
+    assert!(html.contains("Password is required"), "{html}");
+}

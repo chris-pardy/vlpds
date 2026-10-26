@@ -1452,6 +1452,23 @@ pub(super) struct CreateAccountIn {
     /// Genesis records (path, cid, bytes), e.g. a controlled account's profile.
     #[serde(skip)]
     pub genesis: Vec<(String, Cid, Bytes)>,
+    /// The DID, minted ahead with its signing key (a passkey sign-up names
+    /// the DID to the authenticator before the account exists).
+    #[serde(skip)]
+    pub prepared: Option<PreparedDid>,
+    /// A passkey the account is created with, in place of a password (the
+    /// OAuth page's passkey sign-up, never the public method).
+    #[serde(skip)]
+    pub passkey: Option<super::passkeys::Cred>,
+}
+
+/// A DID minted before its account: the signing key (held as a reserved
+/// key meanwhile), the DID, and with PLC registration its genesis op, sent
+/// to the directory only when the account is created.
+pub(super) struct PreparedDid {
+    pub key: Keypair,
+    pub did: String,
+    pub genesis: Option<J>,
 }
 
 /// Account flag: the DID was migrated in, so its document is not ours to
@@ -1554,9 +1571,10 @@ async fn create_account_checked(
     }
     let federated = inp.federated.clone();
     let controllers = inp.controllers.clone();
-    // only a provider signup or a controlled account has no password; an
-    // empty one is none at all
-    let no_password = federated.is_some() || controllers.is_some();
+    let passkey = inp.passkey.clone();
+    // only a provider or passkey signup or a controlled account has no
+    // password; an empty one is none at all
+    let no_password = federated.is_some() || controllers.is_some() || passkey.is_some();
     let password = match inp.password {
         _ if no_password => String::new(),
         Some(p) if !p.trim().is_empty() => p,
@@ -1596,9 +1614,16 @@ async fn create_account_checked(
             return Err(invalid_request("recoveryKey must be a secp256k1 or P-256 did:key"));
         }
     }
-    let key = Arc::new(Keypair::generate());
-    // with --spaces only, so a node without Spaces publishes no Spaces key
-    let kem = app.config.spaces.then(crate::secrets::generate_kem_key);
+    let (key, prepared) = match inp.prepared {
+        Some(PreparedDid { key, did, genesis }) => (key, Some((did, genesis))),
+        None => (Keypair::generate(), None),
+    };
+    let key = Arc::new(key);
+    // with --spaces only, so a node without Spaces publishes no Spaces key.
+    // A prepared DID's genesis op was signed without one: its key is
+    // published once the account is made (kem_backfill::backfill_account).
+    let publish_kem_after = app.config.spaces && prepared.is_some();
+    let kem = (app.config.spaces && prepared.is_none()).then(crate::secrets::generate_kem_key);
     let kem_did_key = kem.as_ref().map(|k| format!("did:key:{}", crate::secrets::kem_multibase(&k.public_key())));
     let mut genesis: Option<(Arc<crate::plc::Plc>, J)> = None;
     let (did, external) = match inp.did.as_deref() {
@@ -1618,14 +1643,20 @@ async fn create_account_checked(
         }
         None => {
             ensure_service_handle(app, &handle, false)?;
-            match &app.plc {
-                Some(plc) => {
+            match (&app.plc, prepared) {
+                (Some(plc), Some((did, Some(op)))) => {
+                    genesis = Some((plc.clone(), op));
+                    (did, false)
+                }
+                (None, Some((did, None))) => (did, false),
+                (_, Some(_)) => return Err(XrpcError::internal("a prepared DID from another PLC setting")),
+                (Some(plc), None) => {
                     let (did, op) =
                         app.mint_plc_did(plc, &key.did_key(), kem_did_key.as_deref(), &handle, recovery_key)?;
                     genesis = Some((plc.clone(), op));
                     (did, false)
                 }
-                None => (app.mint_local_did()?, false),
+                (None, None) => (app.mint_local_did()?, false),
             }
         }
     };
@@ -1742,6 +1773,20 @@ async fn create_account_checked(
             return Err(err);
         }
     }
+    if let Some(c) = &passkey {
+        // as with a provider's identity: never an account without its way in
+        let p = super::passkeys::Passkeys { creds: vec![c.clone()] };
+        let written = super::passkeys::save_if(app, &did, &p, None).await;
+        if !matches!(written, Ok(true)) {
+            release(true, true, claim).await;
+            if let Some((plc, _)) = &genesis {
+                if let Err(t) = plc.tombstone(&did).await {
+                    tracing::error!(%did, "tombstoning the DID of a failed account creation: {t}");
+                }
+            }
+            return Err(written.err().unwrap_or_else(cas_conflict));
+        }
+    }
     let mut acct = Account {
         did: did.clone(),
         handle: handle.clone(),
@@ -1761,6 +1806,9 @@ async fn create_account_checked(
     }
     if let Some(c) = &controllers {
         set_extra(&mut acct, super::controlled::CONTROLLERS, json!(c));
+    }
+    if passkey.is_some() {
+        set_extra(&mut acct, "passkeys", json!(1));
     }
     if genesis.is_some() && recovery_key.is_some() {
         // the user's own rotation key can change the DID without us
@@ -1794,6 +1842,9 @@ async fn create_account_checked(
     }
     if let Err((e, true)) = created {
         release(true, true, claim).await;
+        if passkey.is_some() {
+            let _ = app.private_cas(&did, vec![], vec![super::cas::Op::put(super::passkeys::ROW, None)]).await;
+        }
         if let Some((plc, _)) = &genesis {
             // the DID was registered for an account that doesn't exist
             if let Err(t) = plc.tombstone(&did).await {
@@ -1809,6 +1860,13 @@ async fn create_account_checked(
         app.changes.emit("invite", "*", super::changes::now_ms());
     }
     app.changes.account(&did);
+    if publish_kem_after {
+        // a failed publish is logged, and the account has no key until its
+        // owner publishes one
+        if let Err(e) = crate::kem_backfill::backfill_account(app, &did).await {
+            tracing::warn!(%did, "publishing the kem key of a prepared DID failed: {}", e.message);
+        }
+    }
     Ok(acct)
 }
 
@@ -2869,6 +2927,67 @@ async fn reserve_signing_key(State(app): AppState, body: Option<Json<ReserveSign
         app.put_private(&idx, vec![pmut(&idx, "k", Some(to_json_bytes(&rec)))]).await?;
     }
     Ok(Json(json!({"signingKey": did_key})))
+}
+
+/// A new signing key held as a reservation (swept after a day like any
+/// other) until [`take_reserved_key`]: the passkey sign-up's key, between
+/// minting its DID and creating the account.
+pub(super) async fn reserve_new_key(app: &App) -> XResult<String> {
+    crate::ratelimit::check(&[&crate::ratelimit::RESERVE_SIGNING_KEY_NODE], crate::ratelimit::NODE_KEY, 1)?;
+    let key = Keypair::generate();
+    let did_key = key.did_key();
+    let routing = reserved_routing(&did_key);
+    let wrapped = app.secrets.wrap(crate::secrets::Purpose::ReservedKey, &did_key, &key.to_bytes()).await?;
+    let rec = json!({"key": wrapped, "createdAt": vlatproto::events::now_rfc3339()});
+    app.put_private(&routing, vec![pmut(&routing, "k", Some(to_json_bytes(&rec)))]).await?;
+    Ok(did_key)
+}
+
+/// A DID for `handle` (full, checked) minted ahead of its account, with a
+/// reserved signing key: (did, did:key, PLC genesis op). Nothing is sent
+/// to the directory until the account is created.
+pub(super) async fn prepare_did(app: &App, handle: &str) -> XResult<(String, String, Option<J>)> {
+    let did_key = reserve_new_key(app).await?;
+    match &app.plc {
+        Some(plc) => {
+            // no #atproto_kem: createAccount publishes one once the account is made
+            let (did, op) = app.mint_plc_did(plc, &did_key, None, handle, None)?;
+            Ok((did, did_key, Some(op)))
+        }
+        None => Ok((app.mint_local_did()?, did_key, None)),
+    }
+}
+
+/// createAccount's checks of the handle, email and invite that need no
+/// write, with its messages: a sign-up that has a step before the account
+/// is created (a passkey) fails here rather than after it. The full
+/// handle, normalized.
+pub(super) async fn precheck_signup(app: &App, inp: &CreateAccountIn) -> XResult<String> {
+    let invite = inp.invite_code.as_deref().map(str::trim).filter(|c| !c.is_empty());
+    if app.config.invite_required && invite.is_none() {
+        return Err(XrpcError::bad("InvalidInviteCode", "No invite code provided"));
+    }
+    let email_input = inp.email.as_deref().map(str::trim).unwrap_or_default();
+    if email_input.is_empty() {
+        return Err(invalid_request("Email is required"));
+    }
+    let email = email_input.to_ascii_lowercase();
+    if !email_supported(&email) {
+        return Err(invalid_request("This email address is not supported, please use a different email."));
+    }
+    let handle = normalize_handle(&inp.handle)?;
+    ensure_no_slur(&handle)?;
+    ensure_service_handle(app, &handle, false)?;
+    if !handle_available(app, &handle).await? {
+        return Err(XrpcError::bad("HandleNotAvailable", format!("Handle already taken: {handle}")));
+    }
+    if let Some(did) = did_by_email(app, &email).await? {
+        let held = account_if_exists(app, &did).await?;
+        if held.is_some_and(|a| a.email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(&email))) {
+            return Err(invalid_request(format!("Email already taken: {email_input}")));
+        }
+    }
+    Ok(handle)
 }
 
 /// Clears the reservation and its per-DID index; an expired one yields None.

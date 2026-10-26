@@ -309,6 +309,11 @@ the page says an email has no account here, which createAccount's "Email already
 anyone who asks; each answer costs a pushed request or a sign-in attempt, both rate limited. It's off
 by default.
 
+`--signup-methods` puts the providers whose `signup` is `open` or `invite` on the OAuth sign-up page too, as
+"Continue with …" above the passkey and password. Its link starts the same flow with `signup=1`: a new
+identity goes straight to the form, since the person already chose to make an account, and an identity
+an account uses just signs in.
+
 Keep `signupsPerDay` low for an `open` provider that hands out throwaway accounts. Its cap is cluster-wide
 and counts only accounts created through that provider.
 

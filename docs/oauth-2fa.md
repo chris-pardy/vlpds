@@ -271,6 +271,28 @@ says "Passkey not recognized". Each refusal is counted by reason in
 `vlpds_passkey_failures_total{reason}`. A DID longer than 64 bytes (a long `did:web`) can't be a user
 handle, so its passkeys are a second factor only, and the Security tab says so.
 
+### Creating an account with a passkey
+
+With `--signup-methods` the OAuth sign-up page offers, in order, "Continue with …" for each sign-in
+provider that allows signup ([Sign-in providers](operations/sign-in-providers.md#signup-and-email)),
+"Create with a passkey", and the password form under "Or use a password". The page's script
+(allowed by hash, no fetch) shows the passkey button only where WebAuthn works on the RP ID, and folds the
+password away then. Without it, or without WebAuthn, the page is the password form.
+
+"Create with a passkey" posts the handle, email and invite code. They get every check createAccount
+makes before writing anything (invite present, email valid and free, handle rules and free). Then the
+DID is minted ahead, because the passkey's user handle is the DID. Its signing key is held as a reserved
+key (24 h, swept like `reserveSigningKey`'s, and counted on `reserve-signing-key-node`) and the PLC
+genesis op is kept on the OAuth request, unsent. "Save your passkey" runs `navigator.credentials.create`
+(`residentKey: required`, `userVerification: preferred`, attestation `none`) with a registration
+challenge bound to the browser, the request and that DID. The post is checked like a Security page
+registration, and refused if the browser says the passkey isn't discoverable. Only then is the account
+created, with the passkey row written before the account and the genesis op sent then. A cancelled or
+failed ceremony, Back, or an expired request creates nothing and sends nothing to the directory.
+
+The account has no password, like a provider signup. An email reset sets one, and then the passkey is its
+second factor. The passkey that created it signs this browser in, so the request goes on to consent.
+
 ### Challenges, counters and removal
 
 Challenges are stateless, like DPoP nonces and CSRF tokens. Each one is a nonce and an expiry (5 min)

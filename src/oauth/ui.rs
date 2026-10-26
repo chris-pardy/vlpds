@@ -1,8 +1,9 @@
 //! Server-rendered pages for the authorization flow and session management.
 //! No external assets: one inline stylesheet allowed by hash in the
-//! Content-Security-Policy. Two fixed scripts, each allowed by hash and
+//! Content-Security-Policy. Three fixed scripts, each allowed by hash and
 //! only on its pages: the auto-submit of the `response_mode=form_post`
-//! page, and the passkey ceremony on the sign-in pages ([`PASSKEY_JS`]).
+//! page, the passkey ceremony on the sign-in pages ([`PASSKEY_JS`]), and
+//! the sign-up page's passkey ([`SIGNUP_JS`]).
 //! Operator branding ([`Brand`]) adds a second stylesheet, also by hash,
 //! and changes only the header and the links under the card.
 
@@ -596,6 +597,151 @@ pub fn signup(br: &Brand, ctx: &Ctx, f: &SignupForm) -> String {
         e(&screen_url(ctx, "sign-in"))
     ));
     page(br, "Create an account", &b)
+}
+
+/// `--signup-methods`: what the sign-up page offers besides the password.
+pub struct SignupMethods<'a> {
+    /// "Continue with …" for each provider that allows signup.
+    pub providers: &'a [ProviderLink],
+    /// The RP ID, when a passkey can be created here.
+    pub rp_id: Option<&'a str>,
+    /// Open the password part even with a passkey on offer (its error).
+    pub password_open: bool,
+}
+
+/// The sign-up page's script, allowed by hash like [`PASSKEY_JS`]: on the
+/// form (`#su`) it shows "Create with a passkey" where WebAuthn works here
+/// and folds the password away; on the passkey step (`#pkc`) it runs
+/// `navigator.credentials.create` and posts the attestation as hidden
+/// fields. No fetch.
+pub const SIGNUP_JS: &str = "(function(){var W=window.PublicKeyCredential,h=location.hostname;\
+function ok(d){return W&&h===d.rp&&!/^[\\d.]+$/.test(h)&&h.indexOf(':')<0}\
+function b(s){var r=atob(s.replace(/-/g,'+').replace(/_/g,'/')),u=new Uint8Array(r.length);for(var i=0;i<r.length;i++)u[i]=r.charCodeAt(i);return u}\
+function e(a){var u=new Uint8Array(a),s='';for(var i=0;i<u.length;i++)s+=String.fromCharCode(u[i]);return btoa(s).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'')}\
+var f=document.getElementById('su');if(f){var d=f.dataset;if(!d.rp||!ok(d))return;\
+var g=document.getElementById('su-pk'),pw=document.getElementById('su-pw'),m=f.elements.method;\
+function pk(){m.value='passkey';if(f.reportValidity())f.submit();else m.value=''}\
+g.hidden=false;if(d.pw!=='1')pw.open=false;g.querySelector('button').addEventListener('click',pk);\
+f.addEventListener('submit',function(v){var s=v.submitter;if(!pw.open&&!(s&&s.value==='deny')){v.preventDefault();pk()}});return}\
+var c=document.getElementById('pkc');if(!c)return;d=c.dataset;var E=c.elements,go=document.getElementById('pkc-go'),x=document.getElementById('pkc-err');\
+if(!ok(d)){document.getElementById('pkc-no').hidden=false;return}go.hidden=false;\
+go.addEventListener('click',function(){x.hidden=true;go.disabled=true;\
+navigator.credentials.create({publicKey:{rp:{id:d.rp,name:d.rp},user:{id:b(d.user),name:d.name,displayName:d.name},challenge:b(d.challenge),\
+pubKeyCredParams:JSON.parse(d.algs).map(function(a){return{type:'public-key',alg:a}}),timeout:300000,attestation:'none',\
+authenticatorSelection:{residentKey:'required',requireResidentKey:true,userVerification:'preferred'},extensions:{credProps:true}}}).then(function(k){\
+var r=k.response,t=r.getTransports?r.getTransports():[],p=(k.getClientExtensionResults()||{}).credProps;\
+E.cred_id.value=e(k.rawId);E.client_data.value=e(r.clientDataJSON);E.attestation.value=e(r.attestationObject);\
+E.transports.value=t.join(' ');E.rk.value=p&&p.rk!==undefined?String(p.rk):'';E.method.value='passkey-finish';c.submit()},\
+function(){go.disabled=false;x.hidden=false})})})();";
+
+static SIGNUP_JS_HASH: LazyLock<String> =
+    LazyLock::new(|| base64::engine::general_purpose::STANDARD.encode(sha256(SIGNUP_JS)));
+
+/// [`csp`] plus the sign-up script.
+pub fn csp_signup(b: &Brand, form_action: &[String]) -> String {
+    format!("{}; script-src 'sha256-{}'", csp(b, form_action), *SIGNUP_JS_HASH)
+}
+
+/// The sign-up page with `--signup-methods`: the providers, then one form
+/// whose handle and email serve both a passkey (shown by the script where
+/// it can work) and the password, folded under "Or use a password"
+/// once a passkey is on offer. Without the script it's the password form.
+pub fn signup_methods(br: &Brand, ctx: &Ctx, f: &SignupForm, m: &SignupMethods) -> String {
+    let mut b = format!(
+        "<h1>Create an account on {}</h1><p class=\"muted\">to continue to</p>{}",
+        e(ctx.server_name),
+        client_block(ctx)
+    );
+    if let Some(err) = f.error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(err)));
+    }
+    if !m.providers.is_empty() {
+        b.push_str(&provider_links(m.providers, "Continue with"));
+        b.push_str("<p class=\"muted or\">or</p>");
+    }
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"/oauth/authorize/sign-up\" id=\"su\" data-rp=\"{}\" data-pw=\"{}\">{}<input type=\"hidden\" name=\"method\" value=\"\">",
+        e(m.rp_id.unwrap_or_default()),
+        if m.password_open { "1" } else { "" },
+        hidden(ctx)
+    ));
+    b.push_str(&format!(
+        "<label for=\"handle\">Handle</label>\
+<div class=\"affix\"><input type=\"text\" id=\"handle\" name=\"handle\" value=\"{}\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\" minlength=\"3\" maxlength=\"18\" required>{}</div>\
+<p class=\"hint\">3 to 18 letters, digits or hyphens. You can switch to your own domain later.</p>\
+<label for=\"email\">Email</label>\
+<input type=\"email\" id=\"email\" name=\"email\" value=\"{}\" autocomplete=\"email\" required>",
+        e(f.handle),
+        domain_affix(f),
+        e(f.email)
+    ));
+    if f.invite_required {
+        b.push_str(&format!(
+            "<label for=\"invite\">Invite code</label>\
+<input type=\"text\" id=\"invite\" name=\"invite_code\" value=\"{}\" autocapitalize=\"none\" spellcheck=\"false\" required>",
+            e(f.invite_code)
+        ));
+    }
+    // a plain button, so it's never the form's default (Enter) button
+    b.push_str(
+        "<div id=\"su-pk\" hidden><div class=\"fed\"><button type=\"button\" class=\"primary wide\">Create with a passkey</button></div>\
+<p class=\"hint\">No password needed: your device saves a passkey and unlocks it with your face, fingerprint or screen lock.</p></div>\
+<details id=\"su-pw\" class=\"alt-code\" open><summary>Or use a password</summary>\
+<label for=\"password\">Password</label>\
+<input type=\"password\" id=\"password\" name=\"password\" autocomplete=\"new-password\" minlength=\"8\" maxlength=\"256\">\
+<div class=\"row\"><button type=\"submit\" class=\"primary\" name=\"action\" value=\"sign-up\">Create account</button></div></details>\
+<div class=\"row\"><button type=\"submit\" class=\"back\" name=\"action\" value=\"deny\" formnovalidate>Cancel</button></div></form>",
+    );
+    b.push_str(&format!(
+        "<p class=\"alt\">Already have an account? <a href=\"{}\">Sign in</a></p>",
+        e(&screen_url(ctx, "sign-in"))
+    ));
+    page_with_script(br, "Create an account", &b, SIGNUP_JS)
+}
+
+/// The passkey step of a sign-up: the account is created only once the
+/// browser has made the passkey.
+pub struct PasskeySignup<'a> {
+    /// The full handle.
+    pub handle: &'a str,
+    pub rp_id: &'a str,
+    /// base64url
+    pub challenge: &'a str,
+    /// The WebAuthn user handle (the new DID's bytes), base64url.
+    pub user_id: &'a str,
+    /// `pubKeyCredParams` algorithms, as JSON.
+    pub algs: &'a str,
+    pub error: Option<&'a str>,
+}
+
+pub fn passkey_signup(br: &Brand, ctx: &Ctx, f: &PasskeySignup) -> String {
+    let mut b = format!(
+        "<h1>Save your passkey</h1><p class=\"muted\">for your new account on {}, to continue to</p>{}\
+<p>Your device will ask to save a passkey for <b>@{}</b>. It's how you'll sign in: no password to remember.</p>",
+        e(ctx.server_name),
+        client_block(ctx),
+        e(f.handle)
+    );
+    if let Some(err) = f.error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(err)));
+    }
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"/oauth/authorize/sign-up\" id=\"pkc\" data-rp=\"{}\" data-challenge=\"{}\" data-user=\"{}\" data-name=\"{}\" data-algs=\"{}\">{}\
+<input type=\"hidden\" name=\"method\" value=\"\"><input type=\"hidden\" name=\"cred_id\"><input type=\"hidden\" name=\"client_data\">\
+<input type=\"hidden\" name=\"attestation\"><input type=\"hidden\" name=\"transports\"><input type=\"hidden\" name=\"rk\">\
+<button type=\"button\" id=\"pkc-go\" class=\"primary wide\" hidden>Create passkey</button>\
+<p class=\"err\" id=\"pkc-err\" role=\"alert\" hidden>No passkey was saved, so no account was created. Try again, or go back and use a password.</p>\
+<p class=\"err\" id=\"pkc-no\" hidden>This browser can't create a passkey here. Go back and use a password instead.</p>\
+<noscript><p class=\"err\">Creating a passkey needs JavaScript. Go back and use a password instead.</p></noscript>\
+<div class=\"row\"><button type=\"submit\" class=\"back\" name=\"action\" value=\"back\" formnovalidate>Back</button></div></form>",
+        e(f.rp_id),
+        e(f.challenge),
+        e(f.user_id),
+        e(f.handle),
+        e(f.algs),
+        hidden(ctx)
+    ));
+    page_with_script(br, "Save your passkey", &b, SIGNUP_JS)
 }
 
 /// Account creation with a sign-in provider's identity: no password.

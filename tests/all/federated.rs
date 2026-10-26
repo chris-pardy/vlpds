@@ -2017,3 +2017,83 @@ async fn confirm_signup_skips_prompt_create_and_linked_identities_and_is_off_by_
     let (st, _, _) = b.get(&s, &format!("{}/oauth/federated/signup?ticket={ticket}", s.base)).await;
     assert_eq!(st, 404);
 }
+
+// ---------------------------------------------------------------- sign-up methods
+
+/// The sign-up page (screen=sign-up, not prompt=create) for a new request.
+async fn signup_screen(s: &Srv, b: &mut Browser, f: &Flow<'_>, p: &Pkce) -> (String, String) {
+    let ru = f.request_uri(s, p, "su").await;
+    let url = format!("{}&screen=sign-up", f.authorize_url(s, &ru));
+    let (st, _, html) = b.get(s, &url).await;
+    assert_eq!(st, 200, "{html}");
+    (ru, html)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sign_up_page_offers_providers_without_asking_again() {
+    let s = spawn_with(|c| {
+        c.confirm_signup = true;
+        c.suggest_signup_handle = true;
+        c.signup_methods = true;
+    })
+    .await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    // a sign-in-only provider isn't offered for signing up
+    let closed = Idp::start().await;
+    add_provider(&s, &closed, "closed", json!({"name": "Closed"})).await;
+    idp.state.lock().email = Some("chose-signup@example.com".into());
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let p = pkce();
+    let mut b = Browser::default();
+    let (ru, html) = signup_screen(&s, &mut b, &f, &p).await;
+    // providers that allow signup first, then the passkey and the password
+    assert!(html.contains("<span>Continue with Example</span>") && !html.contains("Continue with Closed"), "{html}");
+    let start = href(&html, "/oauth/federated/start?provider=example").expect("a Continue with link");
+    assert!(start.ends_with("&signup=1"), "{start}");
+    let order = ["Continue with Example", "Create with a passkey", "Or use a password"];
+    let at: Vec<usize> = order.iter().map(|t| html.find(t).unwrap_or_else(|| panic!("{t}: {html}"))).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "{html}");
+
+    // a new identity: the form at once, no "Create a new account?"
+    let (st, _, form) = through_idp(&s, &mut b, &start).await;
+    assert_eq!(st, 200, "{form}");
+    assert!(form.contains("id=\"handle\"") && !form.contains("Create a new account?"), "{form}");
+    assert!(form.contains("value=\"chose-signup@example.com\""), "{form}");
+    let label = hidden_or_handle(&form);
+    let (st, _, consent) = post_signup(&s, &mut b, &form, &label, "chose-signup@example.com", "").await;
+    assert_eq!(st, 200, "{consent}");
+    let did = hidden_field(&consent, "did").expect("consent names the new account");
+    let t = consent_and_token(&s, &mut b, &f, &p, &ru, &consent, &did).await;
+    assert_eq!(session_of(&s, &key, &t).await["did"], json!(did));
+
+    // the same identity from the sign-up page again: signed in, no new account
+    let p2 = pkce();
+    let mut b2 = Browser::default();
+    let (ru, html) = signup_screen(&s, &mut b2, &f, &p2).await;
+    let start = href(&html, "/oauth/federated/start?provider=example").unwrap();
+    let (st, _, consent) = through_idp(&s, &mut b2, &start).await;
+    assert_eq!(st, 200, "{consent}");
+    let t = consent_and_token(&s, &mut b2, &f, &p2, &ru, &consent, &did).await;
+    assert_eq!(session_of(&s, &key, &t).await["did"], json!(did));
+
+    // from the sign-in page a new identity is still asked
+    idp.state.lock().sub = "another-sub".into();
+    idp.state.lock().email = Some("from-sign-in@example.com".into());
+    let (_, callback) = oauth_via_provider(&s, &mut Browser::default(), &f, &pkce()).await;
+    let (st, h, body) = callback;
+    assert_eq!(st, 303, "{body}");
+    assert!(location(&h).starts_with("/oauth/federated/signup?ticket="));
+
+    // without --signup-methods, signup=1 changes nothing: still asked
+    let Setup { s, idp, .. } = confirm_setup().await;
+    idp.state.lock().email = Some("marker@example.com".into());
+    let ru = f.request_uri(&s, &pkce(), "m").await;
+    let mut b = Browser::default();
+    let (_, _, html) = b.authorize(&s, &f, &ru).await;
+    let start = href(&html, "/oauth/federated/start?provider=").unwrap();
+    let (st, h, body) = through_idp(&s, &mut b, &format!("{start}&signup=1")).await;
+    assert_eq!(st, 303, "{body}");
+    assert!(location(&h).starts_with("/oauth/federated/signup?ticket="));
+}

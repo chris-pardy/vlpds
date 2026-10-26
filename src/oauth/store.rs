@@ -103,6 +103,29 @@ pub struct RequestData {
     /// and nothing wider, at the code exchange and every refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_collections: Option<std::collections::BTreeMap<String, Vec<String>>>,
+    /// `--signup-methods`: a passkey sign-up between its form and the
+    /// passkey: what the account will be, its DID minted ahead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_signup: Option<PasskeySignup>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySignup {
+    /// Full, checked.
+    pub handle: String,
+    /// The form's values, to go back to it.
+    pub label: String,
+    pub domain: String,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub invite_code: String,
+    pub did: String,
+    /// The signing key, held as a reserved key (`_reserved:{did:key}`).
+    pub did_key: String,
+    /// The PLC genesis op, sent when the account is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis: Option<serde_json::Value>,
 }
 
 pub fn req_routing(id: &str) -> String {

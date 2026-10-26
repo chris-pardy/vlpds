@@ -758,6 +758,12 @@ struct Args {
     /// already says when one is), so it's off by default.
     #[arg(long, env = "VLPDS_CONFIRM_SIGNUP")]
     confirm_signup: bool,
+    /// The OAuth sign-up page offers the sign-in providers that allow
+    /// signup ("Continue with …") and a passkey in place of a password,
+    /// with the password form kept as a fallback. Off: handle, email and
+    /// password only, as before.
+    #[arg(long, env = "VLPDS_SIGNUP_METHODS")]
+    signup_methods: bool,
     /// Controlled accounts: accounts with controller DIDs instead of a
     /// password and an email, created and driven by their controllers
     /// (docs/controlled-accounts.md).
@@ -1663,6 +1669,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         invite_required: args.invite_required,
         suggest_signup_handle: args.suggest_signup_handle,
         confirm_signup: args.confirm_signup,
+        signup_methods: args.signup_methods,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")

@@ -426,6 +426,7 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
         auth_epoch: String::new(),
         auth_cred: None,
         space_collections: None,
+        passkey_signup: None,
     };
     store::put_request(app, &id, Some(&req)).await?;
     Ok(json!({"request_uri": store::request_uri(&id), "expires_in": PAR_EXPIRES_IN - 1}))
@@ -1831,33 +1832,324 @@ async fn new_signup(app: &App) -> SignupValues {
 }
 
 fn signup_page(app: &App, flow: &Flow, v: &SignupValues, error: Option<&str>, status: StatusCode) -> Response {
+    signup_page_with(app, flow, v, error, status, false)
+}
+
+/// `password_open`: the error is the password form's, so `--signup-methods`
+/// shows that form open.
+fn signup_page_with(
+    app: &App,
+    flow: &Flow,
+    v: &SignupValues,
+    error: Option<&str>,
+    status: StatusCode,
+    password_open: bool,
+) -> Response {
     let csrf = flow.csrf(app);
     let name = server_name(app);
     let domains = app.handle_domains.names();
     let domain = domains.iter().find(|d| **d == v.domain).unwrap_or(&domains[0]);
-    let body = ui::signup(
+    let form = ui::SignupForm {
+        handle: &v.handle,
+        domain,
+        domains: &domains,
+        email: &v.email,
+        invite_code: &v.invite_code,
+        invite_required: app.config.invite_required,
+        error,
+    };
+    let ctx = flow.ctx(&csrf, &name);
+    let body = match app.config.signup_methods {
+        true => {
+            let rp = super::passkeys::rp(app).ok();
+            let m = ui::SignupMethods {
+                providers: &signup_provider_links(app, flow),
+                rp_id: rp.as_ref().map(|r| r.id.as_str()),
+                password_open,
+            };
+            ui::signup_methods(&app.config.brand, &ctx, &form, &m)
+        }
+        false => ui::signup(&app.config.brand, &ctx, &form),
+    };
+    let mut r = flow.page(app, body);
+    if app.config.signup_methods {
+        set_signup_csp(app, &mut r, &flow.form_action());
+    }
+    *r.status_mut() = status;
+    r
+}
+
+// ---------------------------------------------------------------- sign-up methods
+
+/// "Continue with …" on the sign-up page (`--signup-methods`): the providers
+/// that allow signup, starting a sign-up for this request (a new identity
+/// gets the form without `--confirm-signup`'s question; a linked one
+/// signs in).
+fn signup_provider_links(app: &App, flow: &Flow) -> Vec<ui::ProviderLink> {
+    super::federated::offered(app)
+        .into_iter()
+        .filter(|p| p.signup != crate::federated::config::Signup::Off)
+        .map(|p| ui::ProviderLink {
+            href: format!(
+                "/oauth/federated/start?provider={}&request_uri={}&signup=1",
+                ou::encode_uri_component(&p.id),
+                ou::encode_uri_component(&flow.uri)
+            ),
+            name: p.name,
+            icon: p.icon,
+        })
+        .collect()
+}
+
+fn set_signup_csp(app: &App, r: &mut Response, form_action: &[String]) {
+    r.headers_mut()
+        .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&ui::csp_signup(&app.config.brand, form_action)).unwrap());
+}
+
+/// How long a passkey sign-up's request lives once its DID is minted: the
+/// passkey prompt can take a while.
+const PASSKEY_SIGNUP_TTL: i64 = 10 * 60;
+
+/// The registration challenge finishes only for this browser, request and
+/// DID.
+fn signup_passkey_binding(device_id: &str, flow_id: &str, did: &str) -> String {
+    format!("signup\0{device_id}\0{flow_id}\0{did}")
+}
+
+/// The form's handle: its first label under the chosen domain, or a full
+/// handle under a served one.
+fn signup_handle(app: &App, v: &SignupValues) -> String {
+    match app.handle_domains.under(&v.handle) {
+        Some(_) => v.handle.clone(),
+        None => {
+            let domain = app.handle_domains.served(&v.domain).filter(|d| *d == v.domain);
+            format!("{}.{}", v.handle, domain.as_deref().unwrap_or(app.handle_domains.primary()))
+        }
+    }
+}
+
+fn pending_values(p: &store::PasskeySignup) -> SignupValues {
+    SignupValues {
+        handle: p.label.clone(),
+        domain: p.domain.clone(),
+        email: p.email.clone(),
+        invite_code: p.invite_code.clone(),
+    }
+}
+
+/// "Save your passkey": the ceremony for the pending sign-up's DID.
+fn passkey_signup_page(app: &App, flow: &Flow, error: Option<&str>) -> Response {
+    let (Some(p), Ok(rp)) = (&flow.req.passkey_signup, super::passkeys::rp(app)) else {
+        return signup_page(app, flow, &SignupValues::default(), Some(PASSKEY_SIGNUP_EXPIRED), StatusCode::BAD_REQUEST);
+    };
+    let binding = signup_passkey_binding(&flow.device.id, &flow.id, &p.did);
+    let ch =
+        crate::webauthn::mint_challenge(&super::passkeys::challenge_key(app), "register", &binding, now_secs() as u64);
+    let algs = J::from(crate::webauthn::ALGS.to_vec()).to_string();
+    let (csrf, name) = (flow.csrf(app), server_name(app));
+    let body = ui::passkey_signup(
         &app.config.brand,
         &flow.ctx(&csrf, &name),
-        &ui::SignupForm {
-            handle: &v.handle,
-            domain,
-            domains: &domains,
-            email: &v.email,
-            invite_code: &v.invite_code,
-            invite_required: app.config.invite_required,
+        &ui::PasskeySignup {
+            handle: &p.handle,
+            rp_id: &rp.id,
+            challenge: &ou::b64u(ch),
+            user_id: &ou::b64u(p.did.as_bytes()),
+            algs: &algs,
             error,
         },
     );
     let mut r = flow.page(app, body);
-    *r.status_mut() = status;
+    set_signup_csp(app, &mut r, &flow.form_action());
+    if error.is_some() {
+        *r.status_mut() = StatusCode::BAD_REQUEST;
+    }
     r
+}
+
+const PASSKEY_SIGNUP_EXPIRED: &str = "That sign-up expired. Please start again.";
+
+/// Drops the pending sign-up (and its reserved key) from the request.
+async fn drop_passkey_signup(app: &App, flow: &mut Flow) -> Result<(), OAuthError> {
+    if let Some(p) = flow.req.passkey_signup.take() {
+        if let Err(e) = super::server::take_reserved_key(app, &p.did_key).await {
+            tracing::warn!(did = %p.did, "dropping a passkey sign-up's reserved key: {}", e.message);
+        }
+        store::put_request(app, &flow.id, Some(&flow.req)).await?;
+    }
+    Ok(())
+}
+
+/// The form's "Create with a passkey": every check createAccount makes
+/// before writing, then a DID minted ahead (the passkey's user handle is
+/// the DID), kept on the request with its reserved key, and the passkey
+/// step. Nothing is created yet.
+async fn passkey_signup_start(app: &App, mut flow: Flow, v: SignupValues) -> Response {
+    if super::passkeys::rp(app).is_err() {
+        let msg = "Passkeys aren't available here. Use a password instead.";
+        return signup_page_with(app, &flow, &v, Some(msg), StatusCode::BAD_REQUEST, true);
+    }
+    let inp = super::server::CreateAccountIn {
+        handle: signup_handle(app, &v),
+        email: Some(v.email.clone()),
+        invite_code: Some(v.invite_code.clone()).filter(|c| !c.is_empty()),
+        ..Default::default()
+    };
+    let handle = match super::server::precheck_signup(app, &inp).await {
+        Ok(h) => h,
+        Err(e) if e.status.is_server_error() => return server_error_page(app, "Sign-up failed", &e.message),
+        Err(e) => return signup_page(app, &flow, &v, Some(&e.message), StatusCode::BAD_REQUEST),
+    };
+    if let Err(e) = drop_passkey_signup(app, &mut flow).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    let (did, did_key, genesis) = match super::server::prepare_did(app, &handle).await {
+        Ok(x) => x,
+        Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS => {
+            let msg = "Too many sign-up attempts. Please try again later.";
+            return signup_page(app, &flow, &v, Some(msg), e.status);
+        }
+        Err(e) => return server_error_page(app, "Sign-up failed", &e.message),
+    };
+    flow.req.passkey_signup = Some(store::PasskeySignup {
+        handle,
+        label: v.handle,
+        domain: v.domain,
+        email: inp.email.unwrap_or_default(),
+        invite_code: v.invite_code,
+        did,
+        did_key,
+        genesis,
+    });
+    flow.req.expires_at = now_secs() + PASSKEY_SIGNUP_TTL;
+    if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    passkey_signup_page(app, &flow, None)
+}
+
+/// The passkey the browser made: checked like a Security page
+/// registration, then the account created with it as its only way in, and
+/// signed in by it on this browser. Any failure leaves no account.
+async fn passkey_signup_finish(app: &App, mut flow: Flow, f: &HashMap<String, String>) -> Response {
+    let Some(p) = flow.req.passkey_signup.clone() else {
+        return signup_page(app, &flow, &new_signup(app).await, Some(PASSKEY_SIGNUP_EXPIRED), StatusCode::BAD_REQUEST);
+    };
+    let g = |k: &str| f.get(k).map(|v| v.trim()).unwrap_or_default();
+    let rk = match g("rk") {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    if rk == Some(false) {
+        let msg = "That passkey can't sign you in by itself. Try another device or security key, or go back and use a password.";
+        return passkey_signup_page(app, &flow, Some(msg));
+    }
+    let binding = signup_passkey_binding(&flow.device.id, &flow.id, &p.did);
+    let verified = super::passkeys::verify_for_signup(
+        app,
+        &binding,
+        g("cred_id"),
+        g("client_data"),
+        g("attestation"),
+        g("transports"),
+        rk,
+    );
+    let (cred, ch) = match verified {
+        Ok(x) => x,
+        Err(fail) => {
+            super::passkeys::count_failure(fail);
+            return passkey_signup_page(
+                app,
+                &flow,
+                Some("That passkey wasn't accepted. Try again, or go back and use a password."),
+            );
+        }
+    };
+    let cred = super::passkeys::Cred { name: "Passkey".into(), ..cred };
+    match super::internal::claim_replay_anywhere(app, &p.did, &ch.replay_key(), ch.exp as i64).await {
+        Ok(true) => {}
+        Ok(false) => {
+            super::passkeys::count_failure(crate::webauthn::Fail::Replay);
+            return passkey_signup_page(
+                app,
+                &flow,
+                Some("That passkey wasn't accepted. Try again, or go back and use a password."),
+            );
+        }
+        Err(e) => return server_error_page(app, "Sign-up failed", &e.message),
+    }
+    let v = pending_values(&p);
+    // spent whatever happens next: a failure starts over from the form
+    flow.req.passkey_signup = None;
+    if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    let key = match super::server::take_reserved_key(app, &p.did_key).await {
+        Ok(Some(k)) => k,
+        Ok(None) => return signup_page(app, &flow, &v, Some(PASSKEY_SIGNUP_EXPIRED), StatusCode::BAD_REQUEST),
+        Err(e) => return server_error_page(app, "Sign-up failed", &e.message),
+    };
+    let inp = super::server::CreateAccountIn {
+        handle: p.handle.clone(),
+        email: Some(p.email.clone()),
+        invite_code: Some(p.invite_code.clone()).filter(|c| !c.is_empty()),
+        prepared: Some(super::server::PreparedDid { key, did: p.did.clone(), genesis: p.genesis.clone() }),
+        passkey: Some(cred.clone()),
+        ..Default::default()
+    };
+    let acct = match super::server::create_account_inner(app, inp, None).await {
+        Ok(a) => a,
+        Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
+            return with_retry_after(signup_page(app, &flow, &v, Some(BUSY_MESSAGE), e.status))
+        }
+        Err(e) if e.status.is_server_error() => return server_error_page(app, "Sign-up failed", &e.message),
+        Err(e) => return signup_page(app, &flow, &v, Some(&e.message), StatusCode::BAD_REQUEST),
+    };
+    crate::metrics::PASSKEYS.with_label_values(&["registered"]).inc();
+    signed_up(app, flow, &acct.did, Some(cred.auth_ref())).await
+}
+
+/// "Back" from the passkey step: the form again, as it was.
+async fn passkey_signup_back(app: &App, mut flow: Flow) -> Response {
+    let v = match &flow.req.passkey_signup {
+        Some(p) => pending_values(p),
+        None => new_signup(app).await,
+    };
+    if let Err(e) = drop_passkey_signup(app, &mut flow).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    signup_page(app, &flow, &v, None, StatusCode::OK)
+}
+
+/// A new account signs in on this device (by `auth_cred`, a passkey) and
+/// goes on to consent.
+async fn signed_up(app: &App, mut flow: Flow, did: &str, auth_cred: Option<String>) -> Response {
+    let now = now_secs();
+    let epoch = match crate::xrpc::auth_epoch(app, did).await {
+        Ok(e) => e,
+        Err(e) => return server_error_page(app, "Sign-up failed", &e.message),
+    };
+    flow.device.accounts.retain(|a| a.did != did);
+    flow.device.accounts.push(DeviceAccount {
+        did: did.to_string(),
+        authenticated_at: now,
+        auth_epoch: epoch,
+        auth_cred,
+        app_handoff_until: 0,
+    });
+    flow.device.last_seen_at = now;
+    if let Err(e) = store::put_device(app, &flow.device).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    consent_step(app, flow, did).await
 }
 
 /// Creates the account as createAccount does (without a legacy session),
 /// signs it in on this device and continues to consent.
 async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
     use crate::ratelimit as rl;
-    let (mut flow, f) = match form_flow(&app, &headers, &body).await {
+    let (flow, f) = match form_flow(&app, &headers, &body).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -1866,24 +2158,31 @@ async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxByt
         return redirect_error(&app, &flow.req.params, "access_denied", "Access denied");
     }
     let field = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
-    let v = SignupValues {
-        handle: field("handle").trim_start_matches('@').to_ascii_lowercase(),
-        domain: field("domain").to_ascii_lowercase(),
-        email: field("email"),
-        invite_code: field("invite_code"),
+    // --signup-methods: the passkey's steps
+    let method = if app.config.signup_methods { field("method") } else { String::new() };
+    if app.config.signup_methods && field("action") == "back" {
+        return passkey_signup_back(&app, flow).await;
+    }
+    let v = match (&flow.req.passkey_signup, method.as_str()) {
+        (Some(p), "passkey-finish") => pending_values(p),
+        _ => SignupValues {
+            handle: field("handle").trim_start_matches('@').to_ascii_lowercase(),
+            domain: field("domain").to_ascii_lowercase(),
+            email: field("email"),
+            invite_code: field("invite_code"),
+        },
     };
     if rl::check_ip(&[&rl::GLOBAL_IP, &rl::CREATE_ACCOUNT], 1).is_err() {
         let msg = "Too many sign-up attempts. Please try again later.";
-        return signup_page(&app, &flow, &v, Some(msg), StatusCode::TOO_MANY_REQUESTS);
+        return signup_page_with(&app, &flow, &v, Some(msg), StatusCode::TOO_MANY_REQUESTS, method.is_empty());
+    }
+    match method.as_str() {
+        "passkey" => return passkey_signup_start(&app, flow, v).await,
+        "passkey-finish" => return passkey_signup_finish(&app, flow, &f).await,
+        _ => {}
     }
     // the form asks for the first label; a full handle under a served domain is fine too
-    let handle = match app.handle_domains.under(&v.handle) {
-        Some(_) => v.handle.clone(),
-        None => {
-            let domain = app.handle_domains.served(&v.domain).filter(|d| *d == v.domain);
-            format!("{}.{}", v.handle, domain.as_deref().unwrap_or(app.handle_domains.primary()))
-        }
-    };
+    let handle = signup_handle(&app, &v);
     let inp = super::server::CreateAccountIn {
         handle,
         email: Some(v.email.clone()),
@@ -1894,29 +2193,12 @@ async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxByt
     let acct = match super::server::create_account_inner(&app, inp, None).await {
         Ok(a) => a,
         Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
-            return with_retry_after(signup_page(&app, &flow, &v, Some(BUSY_MESSAGE), e.status))
+            return with_retry_after(signup_page_with(&app, &flow, &v, Some(BUSY_MESSAGE), e.status, true))
         }
         Err(e) if e.status.is_server_error() => return server_error_page(&app, "Sign-up failed", &e.message),
-        Err(e) => return signup_page(&app, &flow, &v, Some(&e.message), StatusCode::BAD_REQUEST),
+        Err(e) => return signup_page_with(&app, &flow, &v, Some(&e.message), StatusCode::BAD_REQUEST, true),
     };
-    let now = now_secs();
-    let epoch = match crate::xrpc::auth_epoch(&app, &acct.did).await {
-        Ok(e) => e,
-        Err(e) => return server_error_page(&app, "Sign-up failed", &e.message),
-    };
-    flow.device.accounts.retain(|a| a.did != acct.did);
-    flow.device.accounts.push(DeviceAccount {
-        did: acct.did.clone(),
-        authenticated_at: now,
-        auth_epoch: epoch,
-        auth_cred: None,
-        app_handoff_until: 0,
-    });
-    flow.device.last_seen_at = now;
-    if let Err(e) = store::put_device(&app, &flow.device).await {
-        return server_error_page(&app, "Sign-up failed", &e.description);
-    }
-    consent_step(&app, flow, &acct.did).await
+    signed_up(&app, flow, &acct.did, None).await
 }
 
 // ---------------------------------------------------------------- confirm sign-up

@@ -515,6 +515,10 @@ pub(super) struct FedState {
     /// provider said about its email.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<TicketIdentity>,
+    /// Started from the sign-up page's "Continue with …": the person asked
+    /// for a new account, so `--confirm-signup` doesn't ask again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub signup: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -595,6 +599,10 @@ struct StartQ {
     /// With `account`: only [`crate::oauth::ui::METHODS_RETURN`] means anything.
     #[serde(default, rename = "return")]
     ret: Option<String>,
+    /// With `request_uri`: from the sign-up page (`--signup-methods`), so a
+    /// new identity isn't asked "Create a new account?".
+    #[serde(default)]
+    signup: Option<String>,
 }
 
 /// `link`: the provider asks which of its accounts to use, so a link never
@@ -695,6 +703,7 @@ async fn start_flow(State(app): AppState, headers: HeaderMap, Query(q): Query<St
             && q.request_uri.is_none()
             && q.ret.as_deref() == Some(crate::oauth::ui::METHODS_RETURN),
         identity: None,
+        signup: q.request_uri.is_some() && q.signup.is_some() && app.config.signup_methods,
     };
     let val = Bytes::from(super::server::to_json_bytes(&row));
     let routing = state_routing(&state);
@@ -1015,6 +1024,7 @@ async fn signup_ticket(
             email_verified: id.email_verified,
             display: id.display.clone(),
         }),
+        signup: false,
     };
     let val = Bytes::from(super::server::to_json_bytes(&row));
     let routing = state_routing(&ticket);
@@ -1025,7 +1035,7 @@ async fn signup_ticket(
     }
     // --confirm-signup: "Create a new account?" first, at a URL that
     // survives back and refresh (this callback's state is spent)
-    if super::oauth::confirm_federated_signup(app, st.request_id.as_deref()).await {
+    if !st.signup && super::oauth::confirm_federated_signup(app, st.request_id.as_deref()).await {
         return see_other(&format!("/oauth/federated/signup?ticket={ticket}"));
     }
     signup_form(app, headers, p, &row, &ticket).await
@@ -1720,6 +1730,7 @@ pub(super) fn fixture_rows(did: &str) -> Vec<super::private_rows::PrivateRow> {
         app: false,
         methods: false,
         identity: None,
+        signup: false,
     };
     let link = FedState {
         provider: "wallet".into(),
@@ -1733,6 +1744,7 @@ pub(super) fn fixture_rows(did: &str) -> Vec<super::private_rows::PrivateRow> {
         app: false,
         methods: false,
         identity: None,
+        signup: false,
     };
     let ticket = FedState {
         provider: "example".into(),
@@ -1752,6 +1764,7 @@ pub(super) fn fixture_rows(did: &str) -> Vec<super::private_rows::PrivateRow> {
             email_verified: true,
             display: Some("new@example.com".into()),
         }),
+        signup: false,
     };
     let handoff = Handoff {
         id_hash: "n4bQgYhMfWWaL-qgxVrQFaO_TxsrC4Is0V1sFbDwCgg".into(),

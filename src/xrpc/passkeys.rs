@@ -572,6 +572,29 @@ async fn finish_registration(
     Err(super::server::cas_conflict())
 }
 
+/// A new account's passkey as the OAuth sign-up page posted it (each part
+/// base64url, `transports` space-separated): [`verify_new`]'s checks.
+pub(super) fn verify_for_signup(
+    app: &App,
+    binding: &str,
+    raw_id: &str,
+    client_data: &str,
+    attestation: &str,
+    transports: &str,
+    rk: Option<bool>,
+) -> Result<(Cred, webauthn::Challenge), Fail> {
+    let c = RegistrationIn {
+        raw_id: raw_id.to_string(),
+        response: AttestationIn {
+            client_data_json: client_data.to_string(),
+            attestation_object: attestation.to_string(),
+            transports: transports.split_whitespace().map(String::from).collect(),
+        },
+        client_extension_results: ExtResultsIn { cred_props: Some(CredPropsIn { rk }) },
+    };
+    verify_new(app, binding, &c)
+}
+
 /// Every check of a new credential; nothing written.
 fn verify_new(app: &App, binding: &str, c: &RegistrationIn) -> Result<(Cred, webauthn::Challenge), Fail> {
     let raw_id = decode_capped(&c.raw_id, MAX_ID_B64)?;
