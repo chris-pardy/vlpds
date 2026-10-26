@@ -165,6 +165,43 @@ export async function auploadBlob(data: Blob): Promise<{ blob: unknown }> {
   }
 }
 
+/** Calls as one account: the signed-in one ([`selfCaller`]) or another it holds a session of. */
+export type Caller = {
+  call: <T = any>(nsid: string, o?: CallOpts) => Promise<T>
+  upload: (data: Blob) => Promise<{ blob: unknown }>
+}
+
+export const selfCaller: Caller = { call: acall, upload: auploadBlob }
+
+/**
+ * A caller on a session held in memory only (a controlled account's session its controller
+ * started, vlpds.account.createControlledSession); refreshes once on expiry.
+ */
+export function sessionCaller(start: { accessJwt: string; refreshJwt: string }): Caller {
+  let tokens = { accessJwt: start.accessJwt, refreshJwt: start.refreshJwt }
+  const retry = async <T>(send: (access: string) => Promise<T>): Promise<T> => {
+    try {
+      return await send(tokens.accessJwt)
+    } catch (e) {
+      if (!expired(e)) throw e
+      const out = await call('com.atproto.server.refreshSession', { method: 'POST', auth: `Bearer ${tokens.refreshJwt}` })
+      tokens = { accessJwt: out.accessJwt, refreshJwt: out.refreshJwt }
+      return send(tokens.accessJwt)
+    }
+  }
+  return {
+    call: (nsid, o = {}) => retry((a) => call(nsid, { ...o, auth: `Bearer ${a}` })),
+    upload: (data) =>
+      retry((a) =>
+        fetch('/xrpc/com.atproto.repo.uploadBlob', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${a}`, 'Content-Type': data.type || 'application/octet-stream' },
+          body: data,
+        }).then(parse)
+      ),
+  }
+}
+
 export async function signOut() {
   const s = session
   setSession(null)

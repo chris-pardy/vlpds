@@ -373,6 +373,48 @@ export const setQuota = (a: Who, q: Quota) =>
     done: 'Quota saved',
   })
 
+export const setControlledLimit = (a: Who, c: { override: number | null; default: number }) =>
+  confirmAction({
+    tone: 'warn',
+    title: `Change how many accounts @${a.handle} may create and control?`,
+    items: [`Default: ${c.default ? fmtNum(c.default) : 'unlimited'}. Leave it empty to go back to it; 0 is unlimited.`],
+    fields: [
+      { id: 'limit', label: 'Controlled accounts', type: 'number', initial: c.override != null ? String(c.override) : '' },
+      { id: 'reason', label: 'Reason (audited)' },
+    ],
+    action: 'Save limit',
+    primary: true,
+    call: 'vlpds.admin.setControlledAccountLimit',
+    run: (v) => {
+      const body = { did: a.did, limit: text(v.limit) ? Math.round(Number(text(v.limit))) : null, reason: text(v.reason) || undefined }
+      return onAccount(a, () => admin('vlpds.admin.setControlledAccountLimit', { body }))
+    },
+    done: 'Limit saved',
+  })
+
+export const setControllers = (a: Who, current: string[]) =>
+  confirmAction({
+    tone: 'err',
+    title: `Set the controllers of @${a.handle}?`,
+    items: [
+      'Controllers act as this account and make its app passwords from their Characters page; its mail goes to the first one hosted here.',
+      "A detached controller's sessions end. Leave the list empty to make it an ordinary account again.",
+    ],
+    fields: [
+      { id: 'controllers', label: 'Controller DIDs (space or comma separated)', type: 'textarea', initial: current.join('\n') },
+      { id: 'removePassword', label: "Also remove the account's password (ends its sessions)", type: 'checkbox' },
+      { id: 'reason', label: 'Reason (audited)' },
+    ],
+    action: 'Set controllers',
+    call: 'vlpds.admin.setAccountControllers',
+    run: (v) => {
+      const controllers = text(v.controllers).split(/[\s,]+/).filter(Boolean)
+      const body = { did: a.did, controllers, removePassword: v.removePassword === true, reason: text(v.reason) || undefined }
+      return onAccount(a, () => admin('vlpds.admin.setAccountControllers', { body }))
+    },
+    done: 'Controllers saved',
+  })
+
 export const recountRepo = (a: Who) =>
   confirmAction({
     tone: 'warn',

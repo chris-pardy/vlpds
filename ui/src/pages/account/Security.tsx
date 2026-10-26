@@ -4,7 +4,7 @@ import { Confirm, CopyText, Empty, ErrorNotice, Field, Loading, Notice, PageHead
 import { fmtTime } from '../../lib/format'
 import { useAction, useLoad, useSession } from '../../lib/hooks'
 import { Link } from '../../lib/router'
-import { acall, call, setSession } from '../../lib/xrpc'
+import { acall, call, selfCaller, setSession, type Caller } from '../../lib/xrpc'
 import { RecoveryKeys } from './RecoveryKeys'
 import { SignInMethods } from './SignInMethods'
 import { SignInSecurity } from './SignIns'
@@ -211,8 +211,12 @@ function AccessSummary({ p, appviewAud }: { p: AppPassword; appviewAud?: string 
   }
 }
 
-function AppPasswords() {
-  const list = useLoad<{ passwords: AppPassword[]; appviewAud?: string }>(() => acall('com.atproto.server.listAppPasswords'), [])
+/**
+ * The app passwords of the signed-in account, or (`caller`) of another account through a session of
+ * it, such as a character its controller acts as.
+ */
+export function AppPasswords({ caller = selfCaller, desc }: { caller?: Caller; desc?: string }) {
+  const list = useLoad<{ passwords: AppPassword[]; appviewAud?: string }>(() => caller.call('com.atproto.server.listAppPasswords'), [caller])
   const appviewAud = list.data?.appviewAud
   const [name, setName] = useState('')
   const [access, setAccess] = useState<Access>('full')
@@ -224,7 +228,8 @@ function AppPasswords() {
     const scopes =
       access === 'post' ? POST_ONLY_SCOPES : access === 'read' && appviewAud ? readOnlyScopes(appviewAud) : access === 'custom' ? custom.trim() : undefined
     const dms = privileged && (access === 'full' || access === 'custom')
-    const r = await acall('com.atproto.server.createAppPassword', { body: { name: name.trim(), privileged: dms, ...(scopes ? { scopes } : {}) } })
+    const body = { name: name.trim(), privileged: dms, ...(scopes ? { scopes } : {}) }
+    const r = await caller.call('com.atproto.server.createAppPassword', { body })
     setCreated(r)
     setName('')
     setAccess('full')
@@ -242,13 +247,17 @@ function AppPasswords() {
     </label>
   )
   const revoke = useAction(async (n: string) => {
-    await acall('com.atproto.server.revokeAppPassword', { body: { name: n } })
+    await caller.call('com.atproto.server.revokeAppPassword', { body: { name: n } })
     setRevoking(undefined)
     list.reload()
   })
   const pws = list.data?.passwords ?? []
   return (
-    <Panel title="App passwords" desc="Separate passwords for apps that don't support OAuth. They can't change your password, email or two-factor settings." id="app-passwords">
+    <Panel
+      title="App passwords"
+      desc={desc ?? "Separate passwords for apps that don't support OAuth. They can't change your password, email or two-factor settings."}
+      id="app-passwords"
+    >
       {created && (
         <Notice kind="ok">
           <p>

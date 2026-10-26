@@ -117,6 +117,11 @@ pub struct Config {
     /// Fill in sign-up forms with a random available handle
     /// (`brave-otter-42`) the person can keep or change.
     pub suggest_signup_handle: bool,
+    /// Accounts with controller DIDs in place of a password and an email
+    /// (docs/controlled-accounts.md).
+    pub controlled_accounts: bool,
+    /// The default cap on accounts one controller creates (0: unlimited).
+    pub controlled_accounts_per_controller: u32,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -338,6 +343,8 @@ impl Default for Config {
             plc: Default::default(),
             invite_required: false,
             suggest_signup_handle: false,
+            controlled_accounts: false,
+            controlled_accounts_per_controller: 50,
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

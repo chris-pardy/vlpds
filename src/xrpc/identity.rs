@@ -828,8 +828,10 @@ async fn request_plc_operation_signature(State(app): AppState, Auth(creds): Auth
         check(&[&REQUEST_PLC_OPERATION_SIGNATURE_DAY, &REQUEST_PLC_OPERATION_SIGNATURE_HOUR], &did, 1)?;
     }
     let acct = app.account(&did).await.map_err(|_| XrpcError::bad("InvalidRequest", "account not found"))?;
-    let email =
-        acct.email.clone().ok_or_else(|| XrpcError::bad("InvalidRequest", "account does not have an email address"))?;
+    // a controlled account's code goes to its controller
+    let email = super::controlled::contact_email(&app, &acct)
+        .await
+        .ok_or_else(|| XrpcError::bad("InvalidRequest", "account does not have an email address"))?;
     let permit = super::server::mail_permit(&app, Some(&did), &email, "plc_operation", true).await?;
     let token = super::server::create_email_token(&app, &did, "plc_operation").await?;
     super::server::deliver(&app, permit, &email, crate::mail::Email::PlcOperation { token: &token });

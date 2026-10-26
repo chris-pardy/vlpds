@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
 import { useAction, useLoad, useSession } from '../../lib/hooks'
-import { acall, auploadBlob, XrpcError } from '../../lib/xrpc'
+import { selfCaller, XrpcError, type Caller } from '../../lib/xrpc'
 
 // app.bsky.actor.profile: the profile every atproto app shows. Its limits.
 const COLLECTION = 'app.bsky.actor.profile'
@@ -23,9 +23,9 @@ const graphemes = (s: string) => (segmenter ? [...segmenter.segment(s)] : [...s]
 const blobUrl = (did: string, ref: BlobRef) =>
   `/xrpc/com.atproto.sync.getBlob?did=${encodeURIComponent(did)}&cid=${encodeURIComponent(ref.ref.$link)}`
 
-async function loadProfile(did: string): Promise<Loaded> {
+async function loadProfile(caller: Caller, did: string): Promise<Loaded> {
   try {
-    const r = await acall('com.atproto.repo.getRecord', { params: { repo: did, collection: COLLECTION, rkey: 'self' } })
+    const r = await caller.call('com.atproto.repo.getRecord', { params: { repo: did, collection: COLLECTION, rkey: 'self' } })
     return { value: r.value ?? {}, cid: r.cid }
   } catch (e) {
     if (e instanceof XrpcError && e.error === 'RecordNotFound') return { value: {} }
@@ -59,17 +59,26 @@ type ImageEdit = { kind: 'keep' } | { kind: 'remove' } | { kind: 'new'; blob: Bl
 
 export function Profile() {
   const s = useSession()!
-  const load = useLoad(() => loadProfile(s.did), [s.did])
   return (
     <>
       <PageHead title="Profile" desc="Your name, bio and pictures. Every app on the network shows these, not just this one." />
-      <ErrorNotice error={load.error} />
-      {load.data ? <ProfileForm did={s.did} loaded={load.data} onSaved={load.reload} /> : !load.error && <Loading />}
+      <ProfileEditor did={s.did} caller={selfCaller} />
     </>
   )
 }
 
-function ProfileForm({ did, loaded, onSaved }: { did: string; loaded: Loaded; onSaved: () => void }) {
+/** The profile of `did`, read and written through `caller` (a character's, on the Characters page). */
+export function ProfileEditor({ did, caller }: { did: string; caller: Caller }) {
+  const load = useLoad(() => loadProfile(caller, did), [did, caller])
+  return (
+    <>
+      <ErrorNotice error={load.error} />
+      {load.data ? <ProfileForm did={did} caller={caller} loaded={load.data} onSaved={load.reload} /> : !load.error && <Loading />}
+    </>
+  )
+}
+
+function ProfileForm({ did, caller, loaded, onSaved }: { did: string; caller: Caller; loaded: Loaded; onSaved: () => void }) {
   const v = loaded.value
   const [name, setName] = useState(v.displayName ?? '')
   const [bio, setBio] = useState(v.description ?? '')
@@ -89,7 +98,7 @@ function ProfileForm({ did, loaded, onSaved }: { did: string; loaded: Loaded; on
     const image = async (edit: ImageEdit, current?: BlobRef) => {
       if (edit.kind === 'keep') return current
       if (edit.kind === 'remove') return undefined
-      return (await auploadBlob(edit.blob)).blob as BlobRef
+      return (await caller.upload(edit.blob)).blob as BlobRef
     }
     // everything else on the record (pronouns, website, pinned post, labels...) stays as it was
     const record: ProfileRecord = { ...v, $type: COLLECTION }
@@ -103,7 +112,7 @@ function ProfileForm({ did, loaded, onSaved }: { did: string; loaded: Loaded; on
     set('banner', await image(banner, v.banner))
     if (!record.createdAt) record.createdAt = new Date().toISOString()
     // swapRecord: refuse to overwrite a change made elsewhere since this page loaded
-    await acall('com.atproto.repo.putRecord', {
+    await caller.call('com.atproto.repo.putRecord', {
       body: { repo: did, collection: COLLECTION, rkey: 'self', record, swapRecord: loaded.cid },
     })
     setAvatar({ kind: 'keep' })

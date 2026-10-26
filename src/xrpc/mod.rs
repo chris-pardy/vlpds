@@ -14,6 +14,7 @@ pub mod changes;
 mod console;
 mod console_accounts;
 mod console_storage;
+mod controlled;
 pub mod crawlers;
 mod ctl_load;
 mod email2fa;
@@ -291,6 +292,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(extract::debug_output_layer(
             Router::new()
                 .merge(server::routes())
+                .merge(controlled::routes())
                 .merge(signin::routes())
                 .merge(passkeys::routes())
                 .merge(mfa::routes())

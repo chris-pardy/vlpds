@@ -10,6 +10,7 @@ import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { Overview } from './Overview'
 import { Profile } from './Profile'
+import { CharacterProfile, Characters, serverRunsCharacters } from './Characters'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -21,6 +22,7 @@ import { SignUp } from './SignUp'
 const NAV = [
   { to: '/account', label: 'Overview' },
   { to: '/account/profile', label: 'Profile' },
+  { to: '/account/characters', label: 'Characters', characters: true },
   { to: '/account/identity', label: 'Handle and email' },
   { to: '/account/security', label: 'Security' },
   { to: '/account/repo', label: 'Repository' },
@@ -55,10 +57,13 @@ export function AccountApp({ path }: { path: string }) {
 function SignedIn({ p }: { p: string }) {
   const s = useSession()!
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
+  const characters = useLoad(serverRunsCharacters, []).data
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
   else if (p === '/account/profile') page = <Profile />
+  else if (p === '/account/characters') page = <Characters />
+  else if ((m = match('/account/characters/:did', p))) page = <CharacterProfile did={m.did} />
   else if (p === '/account/identity') page = <Identity />
   else if (p === '/account/security') page = <Security />
   else if (p === '/account/repo') page = <Collections />
@@ -89,7 +94,7 @@ function SignedIn({ p }: { p: string }) {
             <span className="mono">{s.did}</span>
           </div>
           <nav aria-label="Account">
-            {NAV.filter((n) => !n.spaces || spaces).map((n) => (
+            {NAV.filter((n) => (!n.spaces || spaces) && (!n.characters || characters)).map((n) => (
               <Link key={n.to} to={n.to} aria-current={current(n.to) ? 'page' : undefined}>
                 {n.label}
               </Link>

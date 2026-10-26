@@ -317,7 +317,7 @@ async fn suspect_mail(app: &App, did: &str, c: &Cred) {
 /// the change: a refused budget or a missing address is only logged.
 pub(super) async fn security_mail(app: &App, did: &str, what: &str) {
     let Ok(acct) = super::internal::account_anywhere(app, did).await else { return };
-    let Some(email) = acct.email.clone() else { return };
+    let Some(email) = super::controlled::contact_email(app, &acct).await else { return };
     let permit = match super::server::mail_permit(app, Some(did), &email, crate::mail::SECURITY_PURPOSE, false).await {
         Ok(p) => p,
         Err(e) => {

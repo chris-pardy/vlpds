@@ -828,6 +828,9 @@ async fn get_subject(State(app): AppState, Auth(creds): Auth, Query(q): Query<Su
         },
         "quota": super::blob_quota::view(&app, &q.did).await?,
     });
+    if app.config.controlled_accounts {
+        out["controlled"] = super::controlled::view(&app, &q.did).await?;
+    }
     if let Some(u) = q.uri.as_deref().and_then(vlatproto::syntax::parse_space_uri_lenient) {
         let uri = q.uri.as_deref().unwrap_or_default();
         let space = super::space::Space::parse(&u.space())?;

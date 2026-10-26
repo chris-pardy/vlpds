@@ -655,6 +655,37 @@ function Blobs({ a, row, mode }: { a: Who; row?: AccountRow | null; mode: Detail
   )
 }
 
+/** Controlled accounts (--controlled-accounts): this account's controllers, the accounts it controls and its limit. */
+function Controlled({ a }: { a: Who }) {
+  const l = useSubject({ did: a.did })
+  const c = l.data?.controlled
+  if (!l.data || !c) return null
+  const digest = c.controllers.length ? `controlled by ${plural(c.controllers.length, 'account')}` : `controls ${fmtNum(c.controls.length)}`
+  return (
+    <Sec title="Controlled accounts" digest={digest} right={<Src>getSubject · setAccountControllers · setControlledAccountLimit</Src>}>
+      <KV
+        rows={[
+          [
+            'Controllers',
+            c.controllers.length ? (
+              <span className="mono sm">{c.controllers.map(shortDid).join(', ')}</span>
+            ) : (
+              <span className="muted">none: an ordinary account</span>
+            ),
+            { act: btn('Set controllers…', () => act.setControllers(a, c.controllers)) },
+          ],
+          ['Controls', c.controls.length ? c.controls.map((x) => `@${x.handle}`).join(', ') : <span className="muted">none</span>],
+          [
+            'Limit',
+            c.limit ? `${fmtNum(c.controls.length)} of ${fmtNum(c.limit)}` : `${fmtNum(c.controls.length)} · no limit`,
+            { chip: c.override != null ? <Chip k="info">custom</Chip> : undefined, act: btn('Change limit…', () => act.setControlledLimit(a, c)) },
+          ],
+        ]}
+      />
+    </Sec>
+  )
+}
+
 /** Whether this account's AppView calls go to the AppView override, with a toggle. */
 function AppviewOv({ a }: { a: Who }) {
   const l = overrideCfgQ.use()
@@ -1058,7 +1089,12 @@ registerDetail('account', {
     const mailSec = <AccountMail did={did} l={mail} />
     const apppw = <AppPasswords a={a} sec={s} mode={mode} />
     const ops = <Ops did={did} mode={mode} />
-    const blobs = <Blobs a={a} row={r} mode={mode} />
+    const blobs = (
+      <>
+        <Blobs a={a} row={r} mode={mode} />
+        <Controlled a={a} />
+      </>
+    )
     const invites = <Invites a={a} info={i} />
     const appview = <AppviewOv a={a} />
     const spaces = <Spaces did={did} />
