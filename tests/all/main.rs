@@ -43,6 +43,7 @@ mod common;
 mod compaction_polling;
 mod console_api;
 mod console_api_accounts;
+mod controlled_accounts;
 mod cost_defaults;
 mod crawlers;
 mod create_post;

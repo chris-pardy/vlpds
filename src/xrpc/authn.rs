@@ -426,7 +426,7 @@ fn unverified_claims(tok: &str) -> Option<J> {
 
 /// Reference `isDefinitelyServiceAuth`: session and OAuth tokens never carry
 /// `lxm`.
-fn has_lxm(tok: &str) -> bool {
+pub(super) fn has_lxm(tok: &str) -> bool {
     unverified_claims(tok).is_some_and(|c| c.get("lxm").is_some_and(|l| !l.is_null()))
 }
 

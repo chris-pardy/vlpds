@@ -34,9 +34,19 @@ export type Quota = {
   maxBlobCeiling?: number
   over: boolean
 }
+/** vlpds.admin.getControlledAccounts, also getSubject's `controlled` (with --controlled-accounts). */
+export type Controlled = {
+  did: string
+  controllers: string[]
+  controls: { did: string; handle: string; createdAt: string; active: boolean }[]
+  limit: number
+  override: number | null
+  default: number
+}
 export type SubjectDetail = {
   account: { did: string; handle: string; email?: string; createdAt: string; status?: string; takedown: { applied: boolean; ref?: string } }
   quota: Quota
+  controlled?: Controlled
   record?: { uri: string; exists: boolean; takendown: boolean; cid?: string; value?: unknown; blobs?: BlobView[] }
   blob?: BlobView
   /** What a space record is, never what it says (reading it is audited). */

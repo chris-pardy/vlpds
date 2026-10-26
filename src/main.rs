@@ -745,6 +745,16 @@ struct Args {
     /// Require an invite code for createAccount.
     #[arg(long, env = "VLPDS_INVITE_REQUIRED")]
     invite_required: bool,
+    /// Controlled accounts: accounts with controller DIDs instead of a
+    /// password and an email, created and driven by their controllers
+    /// (docs/controlled-accounts.md).
+    #[arg(long, env = "VLPDS_CONTROLLED_ACCOUNTS")]
+    controlled_accounts: bool,
+    /// With --controlled-accounts: how many accounts one controller may
+    /// create with vlpds.account.createControlledAccount (0: unlimited).
+    /// Overridable per controller (vlpds.admin.setControlledAccountLimit).
+    #[arg(long, env = "VLPDS_CONTROLLED_ACCOUNTS_PER_CONTROLLER", default_value_t = 50)]
+    controlled_accounts_per_controller: u32,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1638,6 +1648,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         plc_url: args.plc_url.clone(),
         plc: plc_config(&args)?,
         invite_required: args.invite_required,
+        controlled_accounts: args.controlled_accounts,
+        controlled_accounts_per_controller: args.controlled_accounts_per_controller,
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()

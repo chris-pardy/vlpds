@@ -139,7 +139,7 @@ fn invalid_token(message: &str) -> XrpcError {
     XrpcError::bad("InvalidToken", message)
 }
 
-fn expired_token(message: &str) -> XrpcError {
+pub(super) fn expired_token(message: &str) -> XrpcError {
     XrpcError::bad("ExpiredToken", message)
 }
 
@@ -293,7 +293,7 @@ pub(super) fn full_access(creds: &Credentials) -> XResult<String> {
 }
 
 /// The reference's ACCESS_STANDARD (OAuth and scoped app passwords refused).
-fn standard_no_oauth(creds: &Credentials) -> XResult<String> {
+pub(super) fn standard_no_oauth(creds: &Credentials) -> XResult<String> {
     match creds {
         Credentials::AppPassword { scopes: Some(_), .. } => {
             Err(err(StatusCode::FORBIDDEN, "InsufficientScope", "Scoped app passwords can't use this method"))
@@ -1018,6 +1018,11 @@ struct RefreshState {
     created_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ip: Option<String>,
+    /// A controlled account's session its controller started
+    /// (vlpds.account.createControlledSession): ended when the controller
+    /// is detached, and checked at every refresh (`controlled::still_controls`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller: Option<String>,
 }
 
 fn access_scope(ap: &Option<AppPassRef>) -> &'static str {
@@ -1087,6 +1092,22 @@ pub(super) async fn create_session_tokens(
     auth_cred: Option<String>,
     ip: Option<std::net::IpAddr>,
 ) -> XResult<(String, String)> {
+    create_session_tokens_for(app, did, ap, takendown, epoch, auth_cred, ip, None).await
+}
+
+/// [`create_session_tokens`] of a controlled account's session its
+/// `controller` started.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn create_session_tokens_for(
+    app: &App,
+    did: &str,
+    ap: Option<AppPassRef>,
+    takendown: bool,
+    epoch: Option<&str>,
+    auth_cred: Option<String>,
+    ip: Option<std::net::IpAddr>,
+    controller: Option<String>,
+) -> XResult<(String, String)> {
     use super::cas::{Cond, Op};
     let family = new_family_id();
     let rid = random_hex(24);
@@ -1101,6 +1122,7 @@ pub(super) async fn create_session_tokens(
         auth_cred,
         created_ip: ip.clone(),
         ip,
+        controller,
     };
     let name = format!("sess/{rid}");
     let mut conds = vec![Cond::eq(&name, None)];
@@ -1260,6 +1282,7 @@ pub(super) async fn legacy_sessions(app: &App, did: &str) -> XResult<Vec<J>> {
                 "refreshedAt": st.created_at * 1000,
                 "expiresAt": st.exp * 1000,
                 "passkey": st.auth_cred.is_some(),
+                "controller": st.controller,
                 "ip": st.ip,
                 "signedInIp": st.created_ip,
             })
@@ -1278,8 +1301,17 @@ pub(super) async fn revoke_legacy_family(app: &App, did: &str, family: &str) -> 
 }
 
 async fn revoke_app_password_sessions(app: &App, did: &str, name: &str) -> XResult<()> {
-    let gone =
-        delete_sessions_where(app, did, |_, st| st.app_password.as_ref().is_some_and(|a| a.name == name)).await?;
+    let gone = delete_sessions_where(app, did, |_, st| {
+        st.controller.is_none() && st.app_password.as_ref().is_some_and(|a| a.name == name)
+    })
+    .await?;
+    let fams: Vec<String> = gone.into_iter().map(|st| st.family).collect();
+    revoke_families(app, did, &fams).await
+}
+
+/// A controlled account's sessions its `controller` started.
+pub(super) async fn revoke_controller_sessions(app: &App, did: &str, controller: &str) -> XResult<()> {
+    let gone = delete_sessions_where(app, did, |_, st| st.controller.as_deref() == Some(controller)).await?;
     let fams: Vec<String> = gone.into_iter().map(|st| st.family).collect();
     revoke_families(app, did, &fams).await
 }
@@ -1378,11 +1410,18 @@ async fn describe_server(State(app): AppState) -> Json<J> {
     });
     // Under a vlpds key so other clients don't read it as protocol; absent
     // without --spaces, so that response stays the reference's shape.
+    let mut vl = serde_json::Map::new();
     if app.config.spaces {
-        out["vlpds"] = json!({"spaces": true});
+        vl.insert("spaces".into(), json!(true));
         // the reference's flag for clients to discover the alpha (not in
         // the lexicon)
         out["spacesAlpha"] = json!(true);
+    }
+    if app.config.controlled_accounts {
+        vl.insert("controlledAccounts".into(), json!(true));
+    }
+    if !vl.is_empty() {
+        out["vlpds"] = J::Object(vl);
     }
     Json(out)
 }
@@ -1406,6 +1445,13 @@ pub(super) struct CreateAccountIn {
     /// `email_verified`).
     #[serde(skip)]
     pub email_confirmed: bool,
+    /// A controlled account's controllers (vlpds.account.createControlledAccount):
+    /// created with no password and no email.
+    #[serde(skip)]
+    pub controllers: Option<Vec<String>>,
+    /// Genesis records (path, cid, bytes), e.g. a controlled account's profile.
+    #[serde(skip)]
+    pub genesis: Vec<(String, Cid, Bytes)>,
 }
 
 /// Account flag: the DID was migrated in, so its document is not ours to
@@ -1507,11 +1553,14 @@ async fn create_account_checked(
         return Err(invalid_request("Unsupported input: \"plcOp\""));
     }
     let federated = inp.federated.clone();
-    // only a provider signup has no password; an empty one is none at all
-    let password = match (inp.password, &federated) {
-        (_, Some(_)) => String::new(),
-        (Some(p), None) if !p.trim().is_empty() => p,
-        (_, None) => return Err(invalid_request("Password is required")),
+    let controllers = inp.controllers.clone();
+    // only a provider signup or a controlled account has no password; an
+    // empty one is none at all
+    let no_password = federated.is_some() || controllers.is_some();
+    let password = match inp.password {
+        _ if no_password => String::new(),
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return Err(invalid_request("Password is required")),
     };
     if password.len() > NEW_PASSWORD_MAX_LENGTH {
         return Err(invalid_request(format!(
@@ -1524,13 +1573,20 @@ async fn create_account_checked(
     }
     // the request's spelling, echoed in "Email already taken" as the reference does
     let email_input = inp.email.as_deref().map(str::trim).unwrap_or_default().to_string();
-    if email_input.is_empty() {
-        return Err(invalid_request("Email is required"));
-    }
-    let email = email_input.to_ascii_lowercase();
-    if !email_supported(&email) {
-        return Err(invalid_request("This email address is not supported, please use a different email."));
-    }
+    // a controlled account has none: its mail goes to a controller
+    let email = match controllers.is_some() {
+        true => None,
+        false => {
+            if email_input.is_empty() {
+                return Err(invalid_request("Email is required"));
+            }
+            let email = email_input.to_ascii_lowercase();
+            if !email_supported(&email) {
+                return Err(invalid_request("This email address is not supported, please use a different email."));
+            }
+            Some(email)
+        }
+    };
     let handle = normalize_handle(&inp.handle)?;
     ensure_no_slur(&handle)?;
 
@@ -1583,7 +1639,7 @@ async fn create_account_checked(
             if handle_ok {
                 release_handle(app, handle, did).await;
             }
-            if email_ok {
+            if let (true, Some(email)) = (email_ok, email) {
                 release_email(app, email, did).await;
             }
             if let Some(c) = claim {
@@ -1597,7 +1653,7 @@ async fn create_account_checked(
     // Concurrent: run one after the other, the claims' store round trips, the
     // password hash and the key wrap (KMS) were most of the latency.
     let hash = async {
-        match federated.is_some() {
+        match no_password {
             true => Ok(String::new()),
             false => state::try_hash_password(&password).await,
         }
@@ -1617,8 +1673,18 @@ async fn create_account_checked(
         });
         Ok::<_, crate::secrets::SecretError>((signing?, kem?))
     };
-    let (h, e, password_hash, wrapped, f) =
-        tokio::join!(claim_handle(app, &handle, &did), claim_email(app, &email, &did), hash, wrap_keys, fed_claim);
+    let (h, e, password_hash, wrapped, f) = tokio::join!(
+        claim_handle(app, &handle, &did),
+        async {
+            match &email {
+                Some(e) => claim_email(app, e, &did).await,
+                None => Ok(true),
+            }
+        },
+        hash,
+        wrap_keys,
+        fed_claim
+    );
     let (h_ok, e_ok) = (matches!(h, Ok(true)), matches!(e, Ok(true)));
     match f {
         Ok(true) => {}
@@ -1684,7 +1750,7 @@ async fn create_account_checked(
         wrapped_kem_key: kem_wrapped.as_ref().map(|k| k.0.clone()),
         kem_pubkey: kem_wrapped.map(|k| k.1),
         created_at: vlatproto::events::now_rfc3339(),
-        email: Some(email.clone()),
+        email: email.clone(),
         email_confirmed: inp.email_confirmed && federated.is_some(),
         ..Default::default()
     };
@@ -1692,6 +1758,9 @@ async fn create_account_checked(
     set_extra(&mut acct, "totpEnabled", json!(false));
     if let Some(code) = &invite {
         set_extra(&mut acct, "invitedBy", json!(code));
+    }
+    if let Some(c) = &controllers {
+        set_extra(&mut acct, super::controlled::CONTROLLERS, json!(c));
     }
     if genesis.is_some() && recovery_key.is_some() {
         // the user's own rotation key can change the DID without us
@@ -1704,7 +1773,7 @@ async fn create_account_checked(
         set_extra(&mut acct, "deactivatedAt", json!(vlatproto::events::now_rfc3339()));
         recompute_status(&mut acct);
     }
-    let created = create_repo(app, &did, &handle, key, &acct).await;
+    let created = create_repo(app, &did, &handle, key, &acct, inp.genesis).await;
     if let Err((e, false)) = &created {
         // Ambiguous: the account may exist (or still appear). Ours if it
         // carries this request's signing key (fresh per request, password
@@ -1750,6 +1819,7 @@ async fn create_repo(
     handle: &str,
     key: Arc<Keypair>,
     acct: &Account,
+    records: Vec<(String, Cid, Bytes)>,
 ) -> Result<(), (XrpcError, bool)> {
     let (tx, rx) = oneshot::channel();
     let req = CreateRepoReq {
@@ -1757,7 +1827,7 @@ async fn create_repo(
         handle: handle.to_string(),
         key,
         account_json: Bytes::from(serde_json::to_vec(acct).unwrap()),
-        records: Vec::new(),
+        records,
         reply: tx,
     };
     if let Err(e) = app.workers.route(did).send(WorkerMsg::CreateRepo(req)) {
@@ -1854,7 +1924,7 @@ pub(super) async fn account_if_exists(app: &App, did: &str) -> XResult<Option<Ac
 /// App passwords are server-generated with ~80 bits of randomness, so a fast
 /// deterministic hash is safe (no dictionary to attack) and lets us look
 /// them up by hash.
-fn app_password_hash(did: &str, password: &str) -> String {
+pub(super) fn app_password_hash(did: &str, password: &str) -> String {
     hex::encode(Sha256::digest(format!("vlpds-app-password:{did}:{password}").as_bytes()))
 }
 
@@ -2070,7 +2140,8 @@ async fn create_session_inner(
     };
     let include_email = shows_email(app_pass.as_ref());
     let (access, refresh) =
-        create_session_tokens(app, &acct.did, app_pass, soft_deleted, Some(epoch.as_str()), None, ip).await?;
+        create_session_tokens_for(app, &acct.did, app_pass, soft_deleted, Some(epoch.as_str()), None, ip, None)
+            .await?;
     let ua = super::signin::user_agent(headers);
     // a new browser gets its device cookie here, as on the OAuth pages
     let mut set_cookie = None;
@@ -2158,6 +2229,11 @@ async fn rotate_refresh(
         if ctl(app, did).await?.is_revoked(Some(&st.family), 0) {
             return Err(expired_token("Token has been revoked"));
         }
+        if let Some(c) = &st.controller {
+            if !super::controlled::still_controls(app, did, c).await? {
+                return Err(expired_token("Token has been revoked"));
+            }
+        }
         // Rotation as in the reference: the old token stays usable for a
         // grace period (min(2h, its expiry)) and reuse yields the same next
         // token id; after that it is rejected.
@@ -2212,7 +2288,7 @@ const MAX_APP_PASSWORD_SCOPES_LEN: usize = 2048;
 /// refused: a permission set resolves over the network when an OAuth grant
 /// is made, and an app password has no such step, so its grant would change
 /// under it whenever the set's lexicon does.
-fn app_password_scopes(scopes: Option<&str>) -> XResult<Option<String>> {
+pub(super) fn app_password_scopes(scopes: Option<&str>) -> XResult<Option<String>> {
     let Some(raw) = scopes else { return Ok(None) };
     let mut out: Vec<&str> = Vec::new();
     for s in raw.split_whitespace() {
@@ -2318,7 +2394,8 @@ async fn revoke_app_password(
 pub(super) async fn remove_app_password(app: &App, did: &str, name: &str) -> XResult<bool> {
     let e = ext(app);
     let _g = e.lock(did).await;
-    let found = match get_json::<J>(app, did, &format!("apppass/{name}")).await? {
+    let meta = get_json::<J>(app, did, &format!("apppass/{name}")).await?;
+    let found = match &meta {
         Some(meta) => {
             let mut muts = vec![pmut(did, &format!("apppass/{name}"), None)];
             if let Some(h) = meta["hash"].as_str() {
@@ -2565,7 +2642,14 @@ async fn request_account_delete(State(app): AppState, Auth(creds): Auth) -> XRes
         use crate::ratelimit::*;
         check(&[&REQUEST_ACCOUNT_DELETE_DAY, &REQUEST_ACCOUNT_DELETE_HOUR], &did, 1)?;
     }
-    let (_, email) = mailable_account(&app, &did).await?;
+    // a controlled account's code goes to its controller
+    let acct = app.account(&did).await.map_err(|_| invalid_request("account not found"))?;
+    if is_takendown_account(&acct) {
+        return Err(takedown_error());
+    }
+    let email = super::controlled::contact_email(&app, &acct)
+        .await
+        .ok_or_else(|| invalid_request("account does not have an email address"))?;
     let permit = mail_permit(&app, Some(&did), &email, "delete_account", true).await?;
     let token = create_email_token(&app, &did, "delete_account").await?;
     deliver(&app, permit, &email, crate::mail::Email::DeleteAccount { token: &token });
@@ -3618,6 +3702,7 @@ pub(super) fn scoped_app_password_fixture_rows(did: &str) -> Vec<super::private_
         auth_cred: None,
         created_ip: None,
         ip: None,
+        controller: None,
     };
     let hash = "5e2d1cf1".repeat(8);
     let meta = json!({"name": "bot", "createdAt": "2026-10-01T00:00:00.000Z", "privileged": false, "hash": hash, "scopes": scopes});
@@ -3640,6 +3725,7 @@ pub(super) fn passkey_session_fixture_rows(did: &str, cred: &str) -> Vec<super::
         auth_cred: Some(cred.into()),
         created_ip: None,
         ip: None,
+        controller: None,
     };
 
     vec![(did.into(), "sess/00112233445566778899aabbccddeeff0011223344556622".into(), super::private_rows::enc(&st))]
@@ -3659,6 +3745,7 @@ pub(super) fn fixture_rows(did: &str) -> Vec<super::private_rows::PrivateRow> {
         auth_cred: None,
         created_ip: None,
         ip: None,
+        controller: None,
     };
     let hash = "4f1c0de0".repeat(8);
     let et = EmailToken { token_hash: "ab".repeat(32), requested_at: 1_790_000_000_000 };

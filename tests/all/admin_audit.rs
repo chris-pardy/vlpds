@@ -66,6 +66,7 @@ async fn server(plc: &MockPlc) -> TestServer {
         use_plc(c, url, Arc::new(Keypair::generate()));
         c.plc.recovery_did_key = Some(Keypair::generate().did_key());
         c.cluster.as_mut().unwrap().node_id = NODE.into();
+        c.controlled_accounts = true;
     })
     .await
 }
@@ -360,6 +361,23 @@ async fn every_audited_admin_write_names_its_operator() {
                 let body = json!({"did": a.did, "bytes": 1_000_000});
                 let (_, e) = audited(&s, "quota.set", 1, "admin", post(&s, nsid, body)).await;
                 assert_eq!(e[0]["subject"], account(&a.did));
+            }
+            "vlpds.admin.setAccountControllers" => {
+                let v = s.create_account("audctl").await;
+                secrets.push(v.password.clone());
+                let body = json!({"did": v.did, "controllers": [a.did], "removePassword": true, "reason": "npc"});
+                let (_, e) = audited(&s, "account.controllers", 1, "admin", post(&s, nsid, body)).await;
+                assert_eq!((&e[0]["subject"], &e[0]["reason"]), (&account(&v.did), &json!("npc")));
+                assert_eq!(
+                    e[0]["detail"],
+                    json!({"controllers": [a.did], "added": [a.did], "removed": [], "removePassword": true})
+                );
+            }
+            "vlpds.admin.setControlledAccountLimit" => {
+                let body = json!({"did": a.did, "limit": 200});
+                let (_, e) = audited(&s, "controlled.limit", 1, "admin", post(&s, nsid, body)).await;
+                assert_eq!(e[0]["subject"], account(&a.did));
+                assert_eq!(e[0]["detail"], json!({"limit": 200}));
             }
             "vlpds.admin.setFeatureLevel" => {
                 let st = s.xrpc.get("vlpds.admin.getClusterStatus", &[], &Auth::Admin).await.ok();
