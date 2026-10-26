@@ -3,13 +3,38 @@ import { BrandFooter, DomainAffix, ErrorNotice, Field, Notice, Spinner, Topbar }
 import { domainOf } from '../../lib/domains'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
-import { call, setSession } from '../../lib/xrpc'
+import { call, setSession, XrpcError } from '../../lib/xrpc'
 
-type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean }
+type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean; vlpds?: { signupEmailConfirmation?: boolean } }
 
-/** Account creation (com.atproto.server.createAccount). Apps that want a new
- * account send people through OAuth with prompt=create, which has its own
- * server-rendered sign-up step; this page is for signing up here directly. */
+/** A sign-up waiting for its email (vlpds.account.startSignup), kept for a
+ * reload of this tab. */
+type Pending = { token: string; email: string; handle: string; sent: boolean; notice?: string }
+const PKEY = 'vlpds.pendingSignup'
+
+function loadPending(): Pending | null {
+  try {
+    const s = sessionStorage.getItem(PKEY)
+    return s ? JSON.parse(s) : null
+  } catch {
+    return null
+  }
+}
+
+function savePending(p: Pending | null) {
+  try {
+    if (p) sessionStorage.setItem(PKEY, JSON.stringify(p))
+    else sessionStorage.removeItem(PKEY)
+  } catch {
+    // private mode: only this page's state
+  }
+}
+
+/** Account creation (com.atproto.server.createAccount; with
+ * --require-email-confirmation, vlpds.account.startSignup and the mailed
+ * code). Apps that want a new account send people through OAuth with
+ * prompt=create, which has its own server-rendered sign-up step; this page
+ * is for signing up here directly. */
 export function SignUp() {
   const q = useSearch()
   const d = useLoad<Describe>(() => call('com.atproto.server.describeServer'), [])
@@ -20,6 +45,11 @@ export function SignUp() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const [picked, setPicked] = useState<string>()
+  const [pending, setPendingState] = useState<Pending | null>(loadPending)
+  const setPending = (p: Pending | null) => {
+    savePending(p)
+    setPendingState(p)
+  }
   const domains = d.data?.availableUserDomains ?? []
   // ?domain=at.example.org: an operator's sign-up link for one of the domains
   const linked = `.${(q.get('domain') ?? '').trim().toLowerCase().replace(/^[@.]+/, '')}`
@@ -34,9 +64,13 @@ export function SignUp() {
     setError(undefined)
     try {
       const full = under ? label : `${label}${domain}`
-      const out = await call('com.atproto.server.createAccount', {
-        body: { handle: full, email: email.trim(), password, inviteCode: invite.trim() || undefined },
-      })
+      const body = { handle: full, email: email.trim(), password, inviteCode: invite.trim() || undefined }
+      if (d.data?.vlpds?.signupEmailConfirmation) {
+        const out = await call('vlpds.account.startSignup', { body })
+        setPending({ token: out.signupToken, email: out.email, handle: out.handle, sent: !!out.emailSent, notice: out.message })
+        return
+      }
+      const out = await call('com.atproto.server.createAccount', { body })
       setSession(out)
       navigate('/account', { replace: true })
     } catch (err) {
@@ -44,6 +78,22 @@ export function SignUp() {
     } finally {
       setBusy(false)
     }
+  }
+
+  if (pending) {
+    return (
+      <CheckEmail
+        pending={pending}
+        onChange={setPending}
+        onBack={() => {
+          // the form again, as it was: the handle and password are still here
+          call('vlpds.account.cancelSignup', { body: { signupToken: pending.token } }).catch(() => {})
+          setPending(null)
+          setEmail('')
+          if (!handle) setHandle(pending.handle.split('.')[0])
+        }}
+      />
+    )
   }
 
   return (
@@ -110,6 +160,102 @@ export function SignUp() {
                 <button type="submit" className="btn primary" disabled={busy || !d.data}>
                   {busy && <Spinner />}
                   Create account
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <BrandFooter />
+      </main>
+    </>
+  )
+}
+
+/** "Check your email": the code from the mail creates the account. The
+ * mail's link works too, in any browser; then Confirm with no code here. */
+function CheckEmail({ pending, onChange, onBack }: { pending: Pending; onChange: (p: Pending | null) => void; onBack: () => void }) {
+  const [code, setCode] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const [notice, setNotice] = useState<string | undefined>(pending.notice)
+
+  const confirm = async (e: FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      const out = await call('vlpds.account.confirmSignup', { body: { signupToken: pending.token, code: code.trim() || undefined } })
+      onChange(null)
+      setSession(out)
+      navigate('/account', { replace: true })
+    } catch (err) {
+      if (err instanceof XrpcError && err.error === 'ExpiredSignup') onChange(null)
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resend = async () => {
+    setBusy(true)
+    setError(undefined)
+    setNotice(undefined)
+    try {
+      await call('vlpds.account.resendSignupCode', { body: { signupToken: pending.token } })
+      onChange({ ...pending, sent: true, notice: undefined })
+      setNotice(`We sent a new code to ${pending.email}.`)
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <>
+      <Topbar where="Account" />
+      <main className="signin">
+        <div className="card">
+          <div className="inner">
+            <form onSubmit={confirm}>
+              <h1>Check your email</h1>
+              {pending.sent ? (
+                <p className="sub">
+                  We sent a 6-digit code to <b>{pending.email}</b>. Enter it to create <b>@{pending.handle}</b>.
+                </p>
+              ) : (
+                <p className="sub">
+                  Your sign-up for <b>@{pending.handle}</b> is saved. We'll send a 6-digit code to <b>{pending.email}</b> to confirm it's yours.
+                </p>
+              )}
+              {notice && <Notice kind={pending.sent ? 'ok' : 'warn'}>{notice}</Notice>}
+              <ErrorNotice error={error} />
+              <Field label="Code" hint="The email also has a link that confirms with one click, on any device. If you open it somewhere else, come back here and choose Confirm.">
+                <input
+                  type="text"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={9}
+                  spellCheck={false}
+                  autoFocus
+                />
+              </Field>
+              <div className="row end">
+                <button type="submit" className="btn primary" disabled={busy}>
+                  {busy && <Spinner />}
+                  Confirm
+                </button>
+              </div>
+              <div className="row" style={{ marginTop: 14 }}>
+                <span className="small">No email? Check your spam folder, or:</span>
+                <button type="button" className="btn quiet sm" onClick={resend} disabled={busy}>
+                  Resend code
+                </button>
+                <button type="button" className="btn quiet sm" onClick={onBack} disabled={busy}>
+                  Use a different email
                 </button>
               </div>
             </form>

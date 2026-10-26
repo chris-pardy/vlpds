@@ -32,6 +32,7 @@ pub mod mfa;
 pub mod moderation;
 pub mod oauth;
 pub mod passkeys;
+mod pending_signup;
 #[doc(hidden)]
 pub mod private_rows;
 pub(crate) mod proxy;
@@ -53,6 +54,7 @@ mod webui;
 pub use account_stats::{export_account_totals, scan_totals, totals, totals_loading};
 pub use blobs::spawn_blob_gc;
 pub use import_budget::ImportBudget;
+pub use pending_signup::{backdate as backdate_pending_signup, sweep as sweep_pending_signups};
 pub use repo::DEFAULT_MAX_IMPORT_BYTES;
 pub use repo::{parse_import, ImportedRecord};
 pub(crate) use server::SEC;
@@ -305,6 +307,7 @@ pub fn router(app: Arc<App>) -> Router {
                 .merge(crawlers::routes())
                 .merge(handle_domains::routes())
                 .merge(federated::xrpc_routes())
+                .merge(pending_signup::routes())
                 .merge(space_ops::routes())
                 .merge(match app.config.spaces {
                     true => space::routes()

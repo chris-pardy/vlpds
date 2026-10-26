@@ -852,7 +852,8 @@ async fn claim(
     claim_with(app, path, did, |holder: String| async move {
         match super::internal::account_anywhere(app, &holder).await {
             Ok(a) => Ok(holds(&a)),
-            Err(e) if e.error == "AccountNotFound" => Ok(false),
+            // a sign-up waiting for its email holds its claims until it lapses
+            Err(e) if e.error == "AccountNotFound" => super::pending_signup::stands(app, &holder).await,
             Err(e) => Err(e),
         }
     })
@@ -1420,6 +1421,10 @@ async fn describe_server(State(app): AppState) -> Json<J> {
     if app.config.controlled_accounts {
         vl.insert("controlledAccounts".into(), json!(true));
     }
+    if app.config.require_email_confirmation {
+        // sign up with vlpds.account.startSignup, not createAccount
+        vl.insert("signupEmailConfirmation".into(), json!(true));
+    }
     if !vl.is_empty() {
         out["vlpds"] = J::Object(vl);
     }
@@ -1460,6 +1465,14 @@ pub(super) struct CreateAccountIn {
     /// OAuth page's passkey sign-up, never the public method).
     #[serde(skip)]
     pub passkey: Option<super::passkeys::Cred>,
+    /// The password, already hashed (a pending sign-up hashed it when it
+    /// was made, `--require-email-confirmation`).
+    #[serde(skip)]
+    pub password_hash: Option<String>,
+    /// The email was confirmed with a mailed code or link before the
+    /// account was created (a pending sign-up).
+    #[serde(skip)]
+    pub code_confirmed: bool,
 }
 
 /// A DID minted before its account: the signing key (held as a reserved
@@ -1495,6 +1508,12 @@ async fn create_account(
     // (e.g. `#atproto_labeler`, verified with the DID's label key) is a
     // service of the DID, never the account holder, so it can't bring the DID.
     let requester = requester.filter(|r| !r.iss.contains('#'));
+    // --require-email-confirmation: a new account is made only by a sign-up
+    // that confirms its email first. An account moving in (its own DID,
+    // with service auth from it) and the operator (admin token) still can.
+    if app.config.require_email_confirmation && inp.did.is_none() && !admin_basic_auth(&app, &headers) {
+        return Err(signup_elsewhere(&app));
+    }
     let acct = create_account_inner(&app, inp, requester.as_ref().map(|r| r.iss.as_str())).await?;
     let (access, refresh) = create_session_tokens(&app, &acct.did, None, false, None, None, ip).await?;
     let mut out = json!({"handle": acct.handle, "did": acct.did, "accessJwt": access, "refreshJwt": refresh});
@@ -1504,8 +1523,24 @@ async fn create_account(
     Ok(Json(out))
 }
 
+/// `Authorization: Basic` with the admin token.
+fn admin_basic_auth(app: &App, headers: &HeaderMap) -> bool {
+    let auth = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    auth.and_then(|v| v.strip_prefix("Basic ")).is_some_and(|b| vlatproto::xrpc::basic_admin_ok(b, &app.admin_token))
+}
+
+/// createAccount's refusal of a new account under
+/// `--require-email-confirmation`: where to sign up instead.
+pub(super) fn signup_elsewhere(app: &App) -> XrpcError {
+    let base = app.public_url.trim_end_matches('/');
+    invalid_request(format!(
+        "Sign up at {base}/account/signup (or from an app's sign-in page): new accounts on {} confirm their email before they are created.",
+        public_host(app)
+    ))
+}
+
 /// The reference's safeResolveDidDoc with a forced refresh.
-async fn account_did_doc(app: &App, a: &Account) -> Option<J> {
+pub(super) async fn account_did_doc(app: &App, a: &Account) -> Option<J> {
     if has_external_did(a) {
         app.did_resolver.invalidate(&a.did);
         return app.did_resolver.resolve(&a.did).await.ok().map(|d| (*d).clone());
@@ -1572,11 +1607,12 @@ async fn create_account_checked(
     let federated = inp.federated.clone();
     let controllers = inp.controllers.clone();
     let passkey = inp.passkey.clone();
+    let prehashed = inp.password_hash.clone();
     // only a provider or passkey signup or a controlled account has no
     // password; an empty one is none at all
     let no_password = federated.is_some() || controllers.is_some() || passkey.is_some();
     let password = match inp.password {
-        _ if no_password => String::new(),
+        _ if no_password || prehashed.is_some() => String::new(),
         Some(p) if !p.trim().is_empty() => p,
         _ => return Err(invalid_request("Password is required")),
     };
@@ -1684,9 +1720,10 @@ async fn create_account_checked(
     // Concurrent: run one after the other, the claims' store round trips, the
     // password hash and the key wrap (KMS) were most of the latency.
     let hash = async {
-        match no_password {
-            true => Ok(String::new()),
-            false => state::try_hash_password(&password).await,
+        match (no_password, prehashed) {
+            (true, _) => Ok(String::new()),
+            (false, Some(h)) => Ok(h),
+            (false, None) => state::try_hash_password(&password).await,
         }
     };
     let fed_claim = async {
@@ -1796,9 +1833,12 @@ async fn create_account_checked(
         kem_pubkey: kem_wrapped.map(|k| k.1),
         created_at: vlatproto::events::now_rfc3339(),
         email: email.clone(),
-        email_confirmed: inp.email_confirmed && federated.is_some(),
+        email_confirmed: (inp.email_confirmed && federated.is_some()) || inp.code_confirmed,
         ..Default::default()
     };
+    if inp.code_confirmed {
+        set_extra(&mut acct, "emailConfirmedAt", json!(vlatproto::events::now_rfc3339()));
+    }
     acct.password_hash = password_hash.expect("checked with the signing key");
     set_extra(&mut acct, "totpEnabled", json!(false));
     if let Some(code) = &invite {
@@ -3031,6 +3071,12 @@ pub fn spawn_reserved_key_gc(app: Arc<App>) -> tokio::task::JoinHandle<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            // lapsed sign-ups first: voiding one takes its reserved key
+            match super::pending_signup::sweep(&app).await {
+                Ok(n) if n > 0 => tracing::info!(removed = n, "pending sign-up gc"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("pending sign-up gc: {}", e.message),
+            }
             match sweep_reserved_keys(&app, RESERVED_KEY_TTL).await {
                 Ok(n) if n > 0 => tracing::info!(removed = n, "reserved signing key gc"),
                 Ok(_) => {}

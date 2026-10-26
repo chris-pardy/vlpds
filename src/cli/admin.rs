@@ -299,11 +299,6 @@ impl Client {
         self.send(nsid, rb, true).await.with_context(|| format!("node {node}"))
     }
 
-    /// Without admin credentials (createAccount).
-    async fn post_public(&self, nsid: &str, body: &J) -> Result<J> {
-        self.send(nsid, self.http.post(self.url(nsid)).json(body), false).await
-    }
-
     async fn send(&self, nsid: &str, rb: reqwest::RequestBuilder, admin: bool) -> Result<J> {
         let rb = if admin { rb.basic_auth("admin", Some(&self.token)) } else { rb };
         let r =
@@ -764,7 +759,8 @@ async fn account(c: &Client, cmd: AccountCmd, opts: &Opts, out: &mut dyn Write) 
             if let Some(code) = invite {
                 body["inviteCode"] = json!(code);
             }
-            let r = c.post_public("com.atproto.server.createAccount", &body).await?;
+            // with the admin token, which also passes --require-email-confirmation
+            let r = c.post("com.atproto.server.createAccount", &body).await?;
             let did = r["did"].as_str().filter(|d| d.starts_with("did:")).context("no DID in createAccount reply")?;
             let handle = r["handle"].as_str().unwrap_or(&handle);
             if opts.json {

@@ -109,6 +109,9 @@ a.fedbtn:hover{border-color:var(--ink2)}
 a.fedbtn img{width:18px;height:18px}
 .note{margin:12px 0;padding:8px 11px;border:1px solid var(--accent);border-radius:5px;font-size:14px}
 h2{font-size:15px;margin:16px 0 4px}
+button.link{background:none;border:0;padding:0;color:var(--accent);font-weight:600;font-size:inherit;text-decoration:underline;text-underline-offset:3px}
+input.code{font:600 22px/1.2 "JetBrains Mono",ui-monospace,Menlo,monospace;letter-spacing:.3em;text-align:center}
+.links2{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:6px}
 "#;
 
 static STYLE_HASH: LazyLock<String> = LazyLock::new(|| base64::engine::general_purpose::STANDARD.encode(sha256(STYLE)));
@@ -803,6 +806,112 @@ pub fn federated_signup(br: &Brand, ctx: Option<&Ctx>, f: &FederatedSignup) -> S
 <button type=\"submit\" class=\"back\" name=\"action\" value=\"deny\" formnovalidate>Cancel</button></div></form>",
     );
     page(br, "Create an account", &b)
+}
+
+/// "Check your email" (`--require-email-confirmation`): a sign-up waiting
+/// for the code mailed to its address. Every button posts the one form, so
+/// it works without JavaScript; Confirm is the Enter key's.
+pub struct CheckEmail<'a> {
+    pub action: &'a str,
+    /// The sign-up's id and CSRF fields.
+    pub hidden: String,
+    /// The app it continues to: (client_id, loopback).
+    pub client: Option<(&'a str, bool)>,
+    pub server_name: &'a str,
+    pub email: &'a str,
+    pub handle: &'a str,
+    /// A mail went out (else the first one was refused).
+    pub sent: bool,
+    pub error: Option<&'a str>,
+    pub notice: Option<&'a str>,
+    /// The "Use a different email" form instead.
+    pub changing: bool,
+    /// Confirmed already (its link): a Continue button.
+    pub confirmed: bool,
+}
+
+pub fn check_email(br: &Brand, f: &CheckEmail) -> String {
+    let client = f.client.map(|(id, loopback)| {
+        client_block(&Ctx { request_uri: "", csrf: "", client_id: id, loopback, server_name: f.server_name })
+    });
+    let mut b = String::new();
+    let title = match (f.confirmed, f.changing) {
+        (true, _) => "Email confirmed",
+        (false, true) => "Use a different email",
+        (false, false) => "Check your email",
+    };
+    b.push_str(&format!("<h1>{title}</h1>"));
+    if let Some(c) = &client {
+        b.push_str(&format!(
+            "<p class=\"muted\">to finish your new account on {}, then continue to</p>{c}",
+            e(f.server_name)
+        ));
+    }
+    if let Some(err) = f.error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(err)));
+    }
+    if let Some(n) = f.notice {
+        b.push_str(&format!("<p class=\"note\" role=\"status\">{}</p>", e(n)));
+    }
+    b.push_str(&format!("<form method=\"post\" action=\"{}\">{}", e(f.action), f.hidden));
+    if f.confirmed {
+        b.push_str(&format!(
+            "<p>Your account <b>@{}</b> is ready.</p>\
+<div class=\"row\"><button type=\"submit\" class=\"primary\" name=\"action\" value=\"confirm\" autofocus>Continue</button></div></form>",
+            e(f.handle)
+        ));
+        return page(br, title, &b);
+    }
+    if f.changing {
+        b.push_str(&format!(
+            "<p>We'll send a new code there. Your handle <b>@{}</b> stays the same.</p>\
+<label for=\"email\">Email</label>\
+<input type=\"email\" id=\"email\" name=\"email\" autocomplete=\"email\" required autofocus>\
+<div class=\"row\"><button type=\"submit\" class=\"primary\" name=\"action\" value=\"set-email\">Send code</button>\
+<button type=\"submit\" class=\"back\" name=\"action\" value=\"back\" formnovalidate>Back</button></div></form>",
+            e(f.handle)
+        ));
+        return page(br, title, &b);
+    }
+    match f.sent {
+        true => b.push_str(&format!(
+            "<p>We sent a 6-digit code to <b>{}</b>. Enter it to create <b>@{}</b>.</p>",
+            e(f.email),
+            e(f.handle)
+        )),
+        false => b.push_str(&format!(
+            "<p>Your sign-up for <b>@{}</b> is saved. We'll send a 6-digit code to <b>{}</b> to confirm it's yours.</p>",
+            e(f.handle),
+            e(f.email)
+        )),
+    }
+    // not `required`: Confirm with no code carries on once the mailed link
+    // confirmed it in another browser
+    b.push_str(
+        "<label for=\"code\">Code</label>\
+<input type=\"text\" id=\"code\" name=\"code\" class=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" maxlength=\"9\" spellcheck=\"false\" autofocus>\
+<p class=\"hint\">The email also has a link that confirms with one click, on any device. If you open it somewhere else, come back here and choose Confirm.</p>\
+<div class=\"row\"><button type=\"submit\" class=\"primary\" name=\"action\" value=\"confirm\">Confirm</button></div>\
+<div class=\"alt\">No email? Check your spam folder, or:<div class=\"links2\">\
+<button type=\"submit\" class=\"link\" name=\"action\" value=\"resend\">Resend code</button>\
+<button type=\"submit\" class=\"link\" name=\"action\" value=\"change\">Use a different email</button></div></div></form>",
+    );
+    page(br, title, &b)
+}
+
+/// The mailed link's page: one button, so a mail scanner opening the link
+/// confirms nothing.
+pub fn confirm_link(br: &Brand, server_name: &str, handle: &str, email: &str, hidden: &str) -> String {
+    let b = format!(
+        "<h1>Confirm your email</h1><p>Create the account <b>@{}</b> on {} for <b>{}</b>?</p>\
+<form method=\"post\" action=\"/oauth/sign-up/confirm\">{hidden}<div class=\"fed\">\
+<button type=\"submit\" class=\"primary wide\" autofocus>Confirm and create account</button></div></form>\
+<p class=\"alt\">Didn't sign up? Close this page: without the confirmation no account is created.</p>",
+        e(handle),
+        e(server_name),
+        e(email)
+    );
+    page(br, "Confirm your email", &b)
 }
 
 /// "Create a new account?" (`--confirm-signup`): asked before an OAuth

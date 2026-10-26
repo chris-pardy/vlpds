@@ -102,6 +102,7 @@ plus HTML (`multipart/alternative`), its own sign-in alert in the same layout, a
 | Account deletion | Account Deletion Requested | `delete_account` | `requestAccountDelete` |
 | PLC operation | PLC Update Operation Requested | `plc_operation` | `requestPlcOperationSignature` |
 | Sign-in alert | New Sign-in to Your Account | `sign_in_alert` | a sign-in from a new device (vlpds's own, see [Sign-in alerts](../oauth-2fa.md#sign-in-alerts-and-recent-sign-ins)) |
+| Sign-up code | Confirm Your Email to Create Your Account | `confirm_signup` | a sign-up waiting for its email, its resends and a changed address (vlpds's own, see [Confirming the email before the account](#confirming-the-email-before-the-account)) |
 | Sign-in settings change | Your Account's Sign-in Settings Changed | `security_change` | a passkey added, renamed, removed or refused as a copy, new recovery codes, TOTP turned on or off, or the operator's second-factor reset (vlpds's own, see [Passkeys](../oauth-2fa.md#passkeys)) |
 | Moderation | the moderator's subject | `admin` | admin `sendEmail` |
 
@@ -122,6 +123,7 @@ everything else. Admin `sendEmail` is exempt from all three.
 | `password-reset-account-hour` / `-day` | 5 / hour, 15 / day | the account, from any IP | answered OK but not mailed (no account probing) · `reason="account_limit"` |
 | `requestPlcOperationSignature` | 5 / hour, 15 / day | DID | 429 (the reference has no limit here) |
 | sign-in code de-dup | one new code per 60 s | DID | no new mail (the live code still works) · `reason="dedup"` |
+| sign-up codes (`signup-mail-address`) | 5 / day, and a resend a minute apart | the address (no account exists yet) | the "Check your email" page says so, and the last code keeps working |
 | sign-in alerts | 3 / UTC day, only for a device unseen in 180 days | the account, in its private state | not mailed, the sign-in still works. The alerts also spend the three budgets above, and a spent one drops the alert |
 
 The other mailing endpoints keep the reference's limits. `requestEmailConfirmation`,
@@ -141,6 +143,57 @@ the day stands on every node (they're read at least once a minute).
 If the bucket can't be read or written, mail goes out uncounted instead of not going out at all.
 `vlpds_mail_budget_errors_total` counts those (alert `VlpdsMailBudgetUncounted`). `mail-node-hour`
 still bounds each node, which caps how fast one node can drain the day.
+
+### Confirming the email before the account
+
+`--require-email-confirmation` (`VLPDS_REQUIRE_EMAIL_CONFIRMATION`, off) creates an account only
+once its email is confirmed. Off, sign-up is exactly as before.
+
+A sign-up with a password or a passkey on the OAuth page, and one with a sign-in provider that
+didn't vouch for the address (no `trustEmail`, no `email_verified`, or an address the person typed
+over the provider's), becomes a *pending sign-up* once it passes every createAccount check (handle
+rules and free, email valid, supported and free, the invite usable, the rate limits). Nothing of it
+exists yet: no account, no repo, no firehose event, and no PLC operation sent. Its DID is minted
+ahead, its signing key held as a reserved key and its genesis op kept unsent, as a passkey sign-up's
+is. It holds its handle and email (a stale-claim takeover counts it as standing), keeps the
+password hashed, and lives 24 hours in a private row (`_signup:{did}`).
+
+The address gets a 6-digit code and a link (`confirm_signup`, themed like the other account mail).
+The OAuth page shows **Check your email**: the code, **Confirm**, **Resend code** and **Use a
+different email** (the handle, password or passkey stay). It's a GET page, so a refresh or Back
+shows it again, and it needs no JavaScript. The right code creates the account, its email confirmed,
+signs the browser in and goes on to consent and back to the app as any sign-up does. The link works
+in any browser: it opens a page with **Confirm and create account** (a post, so a mail scanner
+opening the link creates nothing), which creates the account. In the browser that signed up it
+carries straight on; anywhere else it says to go back to that tab, whose **Confirm** (or a refresh)
+then continues. Codes and links are random, stored as keyed digests, compared in constant time and
+spent by the confirmation; a resend replaces both. Five wrong codes cancel the sign-up. Cancelled or
+lapsed, its handle, email and key are released (the hourly GC sweeps lapsed ones). Its OAuth request
+is kept an hour; past that the account still gets made, and the page says to sign in from the app.
+
+A refused mail (a spent mail budget, for instance a provider allowing a few mails an hour while a new
+domain warms up) keeps the sign-up: the page says "We couldn't send the email right now. Please try
+again in a few minutes with Resend code." Each send spends `signup-mail-address` (5 a day per
+address) and then the three mail budgets above, keyed by the address since there's no account yet.
+New sign-ups spend `signup-pending-ip` (5 an hour per IP). `vlpds_pending_signups_total{event}`
+counts them: started, confirmed, failed, mail_refused, locked, expired, cancelled, replaced.
+
+A provider that vouched for the address (`trustEmail` and `email_verified`, address unchanged)
+skips the code, as before. With the flag on, `com.atproto.server.createAccount` refuses new
+accounts (400 `InvalidRequest`, "Sign up at https://{host}/account/signup …"). These still create
+accounts:
+
+- an account moving in: createAccount with its own `did` and service auth from it (`/migrate`,
+  `scripts/migrate-account.mjs`). Its email isn't confirmed by a code: the identity already exists
+  elsewhere, and its email starts unconfirmed, as before, so it gains nothing a confirmed one would;
+- the operator: `vlpds.admin.createAccount` (the console) and createAccount with the admin token
+  (`vlpds admin account create`);
+- controlled accounts (`vlpds.account.createControlledAccount`), which have no email.
+
+The account page's own sign-up (`/account/signup`) uses `vlpds.account.startSignup` (createAccount's
+input), then `vlpds.account.confirmSignup` with the code, or with no code once the link was used;
+`vlpds.account.resendSignupCode` and `vlpds.account.cancelSignup` take the same token.
+`describeServer` says `"vlpds": {"signupEmailConfirmation": true}`.
 
 ### Example: Cloudflare Email Service
 

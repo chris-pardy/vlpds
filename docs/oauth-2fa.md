@@ -293,6 +293,10 @@ failed ceremony, Back, or an expired request creates nothing and sends nothing t
 The account has no password, like a provider signup. An email reset sets one, and then the passkey is its
 second factor. The passkey that created it signs this browser in, so the request goes on to consent.
 
+With `--require-email-confirmation` the verified passkey doesn't create the account yet: the sign-up
+waits for its email code first, holding the passkey, the DID and its reserved key (see
+[Confirming the email before the account](operations/email-and-moderation.md#confirming-the-email-before-the-account)).
+
 ### Challenges, counters and removal
 
 Challenges are stateless, like DPoP nonces and CSRF tokens. Each one is a nonce and an expiry (5 min)

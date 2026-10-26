@@ -1229,6 +1229,54 @@ async fn signup_post(
         Ok(slot) => slot,
         Err(e) => return page(&app, e.status, &e.message),
     };
+    // --require-email-confirmation: an address the provider didn't vouch
+    // for is confirmed by email before the account exists
+    if app.config.require_email_confirmation && !email_confirmed {
+        let (label, domain) = (v.handle.clone(), v.domain.clone());
+        let s = super::pending_signup::Start {
+            handle: inp.handle.clone(),
+            label,
+            domain,
+            email: v.email.clone(),
+            invite_code: v.invite_code.clone(),
+            federated: Some(super::pending_signup::FedSignup {
+                iss: id.iss.clone(),
+                sub: id.sub.clone(),
+                provider: p.id.clone(),
+                display: id.display.clone(),
+            }),
+            device_id: Some(st.device_id.clone()),
+            request_id: st.request_id.clone(),
+            for_app: st.app,
+            ..Default::default()
+        };
+        return match super::pending_signup::start(&app, s).await {
+            Ok(started) => {
+                // the ticket is spent: the pending sign-up carries the identity
+                let _ = app
+                    .private_cas(&routing, vec![Cond::eq(STATE_ROW, Some(raw))], vec![Op::put(STATE_ROW, None)])
+                    .await;
+                if let Some(rid) = &st.request_id {
+                    super::oauth::hold_request(&app, rid).await;
+                }
+                see_other(&super::oauth::check_email_url(&started.held.p.did))
+            }
+            Err(e) => {
+                give_back_signup_slot(&app, &p.id, slot).await;
+                match e.status {
+                    s if s == StatusCode::SERVICE_UNAVAILABLE || !s.is_server_error() => {
+                        let status = if s == StatusCode::TOO_MANY_REQUESTS || s.is_server_error() {
+                            s
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        };
+                        again(e.message, status).await
+                    }
+                    s => page(&app, s, &e.message),
+                }
+            }
+        };
+    }
     let acct = match super::server::create_account_inner(&app, inp, None).await {
         Ok(a) => a,
         Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => return again(e.message, e.status).await,

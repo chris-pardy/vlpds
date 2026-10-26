@@ -107,10 +107,21 @@ pub enum Email<'a> {
         what: &'a str,
         at: &'a str,
     },
+    /// A sign-up waiting for its email (vlpds's own,
+    /// `--require-email-confirmation`): the 6-digit code, and a link that
+    /// confirms in any browser. No account exists yet.
+    ConfirmSignup {
+        handle: &'a str,
+        code: &'a str,
+        link: &'a str,
+    },
 }
 
 /// [`Email::SecurityChange`]'s purpose (mail budgets, metrics).
 pub const SECURITY_PURPOSE: &str = "security_change";
+
+/// [`Email::ConfirmSignup`]'s purpose.
+pub const SIGNUP_PURPOSE: &str = "confirm_signup";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
@@ -131,6 +142,7 @@ impl Email<'_> {
             Email::SignInAuthFactor { .. } => "auth_factor",
             Email::SignInAlert { .. } => "sign_in_alert",
             Email::SecurityChange { .. } => SECURITY_PURPOSE,
+            Email::ConfirmSignup { .. } => SIGNUP_PURPOSE,
         }
     }
 
@@ -141,7 +153,8 @@ impl Email<'_> {
             | Email::ConfirmEmail { token }
             | Email::UpdateEmail { token }
             | Email::PlcOperation { token }
-            | Email::SignInAuthFactor { token, .. } => token,
+            | Email::SignInAuthFactor { token, .. }
+            | Email::ConfirmSignup { code: token, .. } => token,
             Email::SignInAlert { .. } | Email::SecurityChange { .. } => "",
         }
     }
@@ -157,6 +170,7 @@ impl Email<'_> {
             Email::SignInAuthFactor { .. } => "Sign-in Confirmation",
             Email::SignInAlert { .. } => "New Sign-in to Your Account",
             Email::SecurityChange { .. } => "Your Account's Sign-in Settings Changed",
+            Email::ConfirmSignup { .. } => "Confirm Your Email to Create Your Account",
         }
     }
 
@@ -297,6 +311,20 @@ impl Email<'_> {
                     outro_txt: format!("If this was you, there's nothing to do. If it wasn't, change your password right away: {change_pw}\n\nThen check your account's Security page: {security}"),
                 }
             }
+            Email::ConfirmSignup { handle, code, link } => Slots {
+                title: "Confirm your email",
+                preheader: format!("{code} is your code to finish creating @{handle}."),
+                intro: format!(
+                    "To finish creating your account<!-- -->\n                      {}<!-- -->\n                      enter this code on the sign-up page, or<!-- -->\n                      <a\n                        href='{}'\n                        style='color:{color};text-decoration:none;text-decoration-line:underline;font-size:16px;letter-spacing:0.25px'\n                        target='_blank'\n                      >confirm with one click</a>.",
+                    at_handle(handle),
+                    esc(link)
+                ),
+                intro_style: PAD_RIGHT,
+                outro: "The code and link work for 24 hours, on any device. If you\n                      didn&#x27;t sign up, you can ignore this email: no account is\n                      created without it.".into(),
+                outro_style: "",
+                intro_txt: format!("To finish creating your account @{handle}, enter this code on the sign-up page, or open this link to confirm with one click:\n{link}"),
+                outro_txt: "The code and link work for 24 hours, on any device. If you didn't sign up, you can ignore this email: no account is created without it.".into(),
+            },
         };
 
         let name = b.service_name(public_url);
@@ -627,6 +655,25 @@ mod tests {
             r.text
         );
         assert!(r.text.contains("Security page: https://pds.example.com/account/security"), "{}", r.text);
+    }
+
+    #[test]
+    fn confirm_signup() {
+        let link = "https://pds.example.com/oauth/sign-up/confirm?id=did%3Aplc%3Aabc&t=x'y";
+        let e = Email::ConfirmSignup { handle: "alice.test", code: "042917", link };
+        assert_eq!((e.purpose(), e.token()), ("confirm_signup", "042917"));
+        let r = e.render(&Branding::default(), URL);
+        assert_eq!(r.subject, "Confirm Your Email to Create Your Account");
+        assert!(!r.html.contains("{{"), "{}", r.html);
+        assert!(r.html.contains(">042917</code>"), "{}", r.html);
+        assert!(r
+            .html
+            .contains("href='https://pds.example.com/oauth/sign-up/confirm?id=did%3Aplc%3Aabc&amp;t=x&#x27;y'"));
+        assert!(r.html.contains("042917 is your code to finish creating @alice.test."), "{}", r.html);
+        assert!(r.text.contains(&format!("one click:\n{link}\n\n042917\n\n")), "{}", r.text);
+        assert!(r.text.contains("no account is created without it"), "{}", r.text);
+        let r = Email::ConfirmSignup { handle: "<b>x.test", code: "1", link }.render(&Branding::default(), URL);
+        assert!(r.html.contains("&lt;b&gt;x.test") && !r.html.contains("<b>x"), "{}", r.html);
     }
 
     #[test]

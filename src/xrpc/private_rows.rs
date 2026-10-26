@@ -158,7 +158,7 @@ pub fn federated_row_fixtures(did: &str) -> Vec<PrivateRow> {
 /// the same bytes (a field this build would drop).
 pub fn check_private_row(routing: &str, name: &str, val: &[u8]) -> anyhow::Result<&'static str> {
     type Check = fn(&str, &str, &[u8]) -> Option<anyhow::Result<&'static str>>;
-    let checks: [Check; 10] = [
+    let checks: [Check; 11] = [
         super::server::check_row,
         super::admin::check_row,
         super::email2fa::check_row,
@@ -168,6 +168,7 @@ pub fn check_private_row(routing: &str, name: &str, val: &[u8]) -> anyhow::Resul
         super::passkeys::check_row,
         super::mfa::check_row,
         super::federated::check_row,
+        super::pending_signup::check_row,
         check_shared_row,
     ];
     for check in checks {

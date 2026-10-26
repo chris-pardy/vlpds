@@ -7,7 +7,7 @@
 
 mod templates;
 
-pub use templates::{html_to_text, Branding, Email, SECURITY_PURPOSE};
+pub use templates::{html_to_text, Branding, Email, SECURITY_PURPOSE, SIGNUP_PURPOSE};
 
 use crate::xrpc::{Mail, Mailer};
 use lettre::message::{header::ContentType, Mailbox, MultiPart};

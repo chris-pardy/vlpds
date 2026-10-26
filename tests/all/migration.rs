@@ -12,10 +12,10 @@ use axum::routing::get;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-type Docs = Arc<Mutex<HashMap<String, J>>>;
+pub(crate) type Docs = Arc<Mutex<HashMap<String, J>>>;
 
 /// A PLC directory stand-in: `GET /{did}` -> the document set for it.
-async fn stub_plc() -> (String, Docs) {
+pub(crate) async fn stub_plc() -> (String, Docs) {
     let docs: Docs = Arc::default();
     let app = axum::Router::new()
         .route(
@@ -34,7 +34,7 @@ async fn stub_plc() -> (String, Docs) {
     (url, docs)
 }
 
-async fn pds(plc: &str, service_did: &str) -> TestServer {
+pub(crate) async fn pds(plc: &str, service_did: &str) -> TestServer {
     let (plc, sd) = (plc.to_string(), service_did.to_string());
     TestServer::spawn_with(move |c| {
         c.plc_url = plc;
@@ -43,7 +43,7 @@ async fn pds(plc: &str, service_did: &str) -> TestServer {
     .await
 }
 
-async fn service_auth(s: &TestServer, a: &TestAccount, aud: &str, lxm: &str) -> String {
+pub(crate) async fn service_auth(s: &TestServer, a: &TestAccount, aud: &str, lxm: &str) -> String {
     s.xrpc.get("com.atproto.server.getServiceAuth", &[("aud", aud), ("lxm", lxm)], &a.auth()).await.ok()["token"]
         .as_str()
         .unwrap()

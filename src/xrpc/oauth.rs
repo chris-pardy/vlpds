@@ -88,6 +88,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize/no-account", post(authorize_no_account))
         .route("/oauth/authorize/select", post(authorize_select))
         .route("/oauth/authorize/consent", post(authorize_consent))
+        .route("/oauth/sign-up/email", get(signup_email_get).post(signup_email_post))
+        .route("/oauth/sign-up/confirm", get(signup_link_get).post(signup_link_post))
         .route("/oauth/account", get(account_page))
         .route("/oauth/account/sign-in", post(account_sign_in))
         .route("/oauth/account/sign-out", post(account_sign_out))
@@ -695,6 +697,23 @@ fn csrf_token(app: &App, device_id: &str, scope: &str) -> String {
 /// A token bound to the device cookie and the request, plus Fetch-Metadata
 /// and Origin checks when the browser sends them.
 fn check_csrf(app: &App, headers: &HeaderMap, device: &Device, scope: &str, token: Option<&String>) -> bool {
+    check_csrf_id(app, headers, &device.id, scope, token)
+}
+
+/// [`check_csrf`] for a device known by its id.
+fn check_csrf_id(app: &App, headers: &HeaderMap, device_id: &str, scope: &str, token: Option<&String>) -> bool {
+    if !same_origin_post(app, headers) {
+        return false;
+    }
+    match token {
+        Some(t) => crate::auth::ct_eq(t.as_bytes(), csrf_token(app, device_id, scope).as_bytes()),
+        None => false,
+    }
+}
+
+/// Fetch-Metadata and Origin, when the browser sends them, say this post
+/// came from one of this server's pages.
+fn same_origin_post(app: &App, headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site != "same-origin" && site != "none" {
             return false;
@@ -708,10 +727,7 @@ fn check_csrf(app: &App, headers: &HeaderMap, device: &Device, scope: &str, toke
             return false;
         }
     }
-    match token {
-        Some(t) => crate::auth::ct_eq(t.as_bytes(), csrf_token(app, &device.id, scope).as_bytes()),
-        None => false,
-    }
+    true
 }
 
 /// The form-action source allowing the post-consent redirect.
@@ -2085,6 +2101,29 @@ async fn passkey_signup_finish(app: &App, mut flow: Flow, f: &HashMap<String, St
     if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
         return server_error_page(app, "Sign-up failed", &e.description);
     }
+    if app.config.require_email_confirmation {
+        // the passkey is checked; the account waits for the email
+        let s = super::pending_signup::Start {
+            handle: p.handle.clone(),
+            label: p.label.clone(),
+            domain: p.domain.clone(),
+            email: p.email.clone(),
+            invite_code: p.invite_code.clone(),
+            prepared: Some((p.did.clone(), p.did_key.clone(), p.genesis.clone())),
+            passkey: Some(cred),
+            device_id: Some(flow.device.id.clone()),
+            request_id: Some(flow.id.clone()),
+            ..Default::default()
+        };
+        return match start_pending(app, &mut flow, s).await {
+            Ok(r) => r,
+            Err(e) if e.status.is_server_error() => server_error_page(app, "Sign-up failed", &e.message),
+            Err(e) => {
+                let status = if e.status == StatusCode::TOO_MANY_REQUESTS { e.status } else { StatusCode::BAD_REQUEST };
+                signup_page(app, &flow, &v, Some(&e.message), status)
+            }
+        };
+    }
     let key = match super::server::take_reserved_key(app, &p.did_key).await {
         Ok(Some(k)) => k,
         Ok(None) => return signup_page(app, &flow, &v, Some(PASSKEY_SIGNUP_EXPIRED), StatusCode::BAD_REQUEST),
@@ -2149,7 +2188,7 @@ async fn signed_up(app: &App, mut flow: Flow, did: &str, auth_cred: Option<Strin
 /// signs it in on this device and continues to consent.
 async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
     use crate::ratelimit as rl;
-    let (flow, f) = match form_flow(&app, &headers, &body).await {
+    let (mut flow, f) = match form_flow(&app, &headers, &body).await {
         Ok(x) => x,
         Err(r) => return r,
     };
@@ -2183,6 +2222,30 @@ async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxByt
     }
     // the form asks for the first label; a full handle under a served domain is fine too
     let handle = signup_handle(&app, &v);
+    if app.config.require_email_confirmation {
+        let s = super::pending_signup::Start {
+            handle,
+            label: v.handle.clone(),
+            domain: v.domain.clone(),
+            email: v.email.clone(),
+            invite_code: v.invite_code.clone(),
+            password: f.get("password").cloned(),
+            device_id: Some(flow.device.id.clone()),
+            request_id: Some(flow.id.clone()),
+            ..Default::default()
+        };
+        return match start_pending(&app, &mut flow, s).await {
+            Ok(r) => r,
+            Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
+                with_retry_after(signup_page_with(&app, &flow, &v, Some(BUSY_MESSAGE), e.status, true))
+            }
+            Err(e) if e.status.is_server_error() => server_error_page(&app, "Sign-up failed", &e.message),
+            Err(e) => {
+                let status = if e.status == StatusCode::TOO_MANY_REQUESTS { e.status } else { StatusCode::BAD_REQUEST };
+                signup_page_with(&app, &flow, &v, Some(&e.message), status, true)
+            }
+        };
+    }
     let inp = super::server::CreateAccountIn {
         handle,
         email: Some(v.email.clone()),
@@ -2199,6 +2262,359 @@ async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxByt
         Err(e) => return signup_page_with(&app, &flow, &v, Some(&e.message), StatusCode::BAD_REQUEST, true),
     };
     signed_up(&app, flow, &acct.did, None).await
+}
+
+// ---------------------------------------------------------------- email confirmation
+
+/// A pending sign-up's "Check your email" page (`--require-email-confirmation`):
+/// a GET, so a refresh or Back shows it again.
+pub(super) fn check_email_url(did: &str) -> String {
+    format!("/oauth/sign-up/email?id={}", ou::encode_uri_component(did))
+}
+
+fn check_email_scope(did: &str) -> String {
+    format!("signup-email\0{did}")
+}
+
+/// The sign-up form's pending sign-up, and the OAuth request kept for it
+/// while it waits; then its page.
+async fn start_pending(app: &App, flow: &mut Flow, s: super::pending_signup::Start) -> XResult<Response> {
+    let started = super::pending_signup::start(app, s).await?;
+    hold_request(app, &flow.id).await;
+    flow.req.expires_at = flow.req.expires_at.max(now_secs() + super::pending_signup::REQUEST_TTL_SECS);
+    Ok(redirect_to(&check_email_url(&started.held.p.did)))
+}
+
+/// Keeps an OAuth request while its sign-up waits for the email. Best
+/// effort: an expired request still leaves the account to sign in to.
+pub(super) async fn hold_request(app: &App, request_id: &str) {
+    if let Ok(Some(mut req)) = store::get_request(app, request_id).await {
+        req.expires_at = req.expires_at.max(now_secs() + super::pending_signup::REQUEST_TTL_SECS);
+        if let Err(e) = store::put_request(app, request_id, Some(&req)).await {
+            tracing::warn!("keeping the OAuth request of a pending sign-up: {}", e.description);
+        }
+    }
+}
+
+/// The OAuth request a pending sign-up continues, while it can still
+/// finish.
+async fn pending_request(app: &App, p: &super::pending_signup::Pending) -> Option<(RequestData, Arc<Client>)> {
+    let req = store::get_request(app, p.request_id.as_deref()?).await.ok()??;
+    let done = req.did.is_some() || req.code_hash.is_some() || req.consumed.is_some();
+    if done || req.expires_at < now_secs() {
+        return None;
+    }
+    let client = client::get_client(&req.client_id, app.config.dev_mode, &app.public_url).await.ok()?;
+    Some((req, client))
+}
+
+struct EmailPage<'a> {
+    notice: Option<&'a str>,
+    error: Option<&'a str>,
+    changing: bool,
+    status: StatusCode,
+}
+
+impl Default for EmailPage<'_> {
+    fn default() -> Self {
+        EmailPage { notice: None, error: None, changing: false, status: StatusCode::OK }
+    }
+}
+
+async fn check_email_page(
+    app: &App,
+    device_id: &str,
+    p: &super::pending_signup::Pending,
+    o: EmailPage<'_>,
+) -> Response {
+    let csrf = csrf_token(app, device_id, &check_email_scope(&p.did));
+    let req = pending_request(app, p).await;
+    let name = server_name(app);
+    let hidden = format!(
+        "<input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+        ou::html_escape(&p.did),
+        ou::html_escape(&csrf)
+    );
+    let sent = p.sent_at > 0;
+    let body = ui::check_email(
+        &app.config.brand,
+        &ui::CheckEmail {
+            action: "/oauth/sign-up/email",
+            hidden,
+            client: req.as_ref().map(|(_, c)| (c.id.as_str(), c.loopback)),
+            server_name: &name,
+            email: &p.email,
+            handle: &p.handle,
+            sent,
+            error: o.error.or((!sent && o.notice.is_none()).then_some(super::pending_signup::MAIL_LATER)),
+            notice: o.notice,
+            changing: o.changing,
+            confirmed: p.confirmed_at.is_some(),
+        },
+    );
+    // Confirm can end in the redirect back to the app
+    let form_action: Vec<String> = req.and_then(|(r, _)| redirect_source(&r.params.redirect_uri)).into_iter().collect();
+    html(app, o.status, body, &form_action, None)
+}
+
+/// The pending sign-up `did`, when this browser started it.
+#[allow(clippy::result_large_err)]
+async fn own_pending(
+    app: &App,
+    headers: &HeaderMap,
+    did: &str,
+) -> Result<(String, super::pending_signup::Held), Response> {
+    use super::pending_signup as ps;
+    let held = match ps::load(app, did).await {
+        Ok(Some(h)) => h,
+        Ok(None) => {
+            // continued already (another tab, or Back after it), or lapsed
+            return Err(match super::server::account_if_exists(app, did).await {
+                Ok(Some(a)) if did.starts_with("did:") => account_ready_page(app, &a.handle),
+                _ => error_page(app, StatusCode::BAD_REQUEST, "Sign-up expired", ps::EXPIRED),
+            });
+        }
+        Err(e) => return Err(server_error_page(app, "Sign-up failed", &e.message)),
+    };
+    let Some(device) = device_cookie_id(headers).filter(|d| held.p.device_id.as_deref() == Some(d.as_str())) else {
+        let msg = "This sign-up was started in another browser. Open the link in the email to confirm it here, or go back to the browser you started in.";
+        return Err(error_page(app, StatusCode::FORBIDDEN, "Check your email", msg));
+    };
+    if held.p.confirmed_at.is_none() && now_secs() >= held.p.expires_at {
+        ps::void(app, &held.p, "expired").await;
+        return Err(error_page(app, StatusCode::BAD_REQUEST, "Sign-up expired", ps::EXPIRED));
+    }
+    Ok((device, held))
+}
+
+async fn signup_email_get(
+    State(app): AppState,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let did = q.get("id").map(String::as_str).unwrap_or_default();
+    match own_pending(&app, &headers, did).await {
+        Ok((device, held)) => check_email_page(&app, &device, &held.p, EmailPage::default()).await,
+        Err(r) => r,
+    }
+}
+
+/// The page's buttons: Confirm (the code; with none, an account its link
+/// already made), Resend code, Use a different email.
+async fn signup_email_post(
+    State(app): AppState,
+    super::moderation::ClientIp(ip): super::moderation::ClientIp,
+    headers: HeaderMap,
+    body: AxBytes,
+) -> Response {
+    use super::pending_signup::{self as ps, Confirmed};
+    let f = form_fields(&body);
+    let did = f.get("id").map(String::as_str).unwrap_or_default();
+    let (device, mut held) = match own_pending(&app, &headers, did).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if !check_csrf_id(&app, &headers, &device, &check_email_scope(did), f.get("csrf")) {
+        return error_page(
+            &app,
+            StatusCode::FORBIDDEN,
+            "Sign-up failed",
+            "Invalid or missing CSRF token; please reload the page.",
+        );
+    }
+    fn bad(error: &str) -> EmailPage<'_> {
+        EmailPage { error: Some(error), status: StatusCode::BAD_REQUEST, ..Default::default() }
+    }
+    match f.get("action").map(String::as_str).unwrap_or("confirm") {
+        "change" if held.p.confirmed_at.is_none() => {
+            let o = EmailPage { changing: true, ..Default::default() };
+            return check_email_page(&app, &device, &held.p, o).await;
+        }
+        "back" => return check_email_page(&app, &device, &held.p, EmailPage::default()).await,
+        a @ ("resend" | "set-email") if held.p.confirmed_at.is_none() => {
+            let r = match a {
+                "resend" => ps::send(&app, &mut held).await,
+                _ => ps::change_email(&app, &mut held, f.get("email").map(String::as_str).unwrap_or_default()).await,
+            };
+            return match r {
+                Ok(ps::Mailed::Sent) => {
+                    let n = format!("We sent a new code to {}.", held.p.email);
+                    let o = EmailPage { notice: Some(&n), ..Default::default() };
+                    check_email_page(&app, &device, &held.p, o).await
+                }
+                Ok(other) => {
+                    let msg = other.refusal().unwrap_or_default();
+                    let o =
+                        EmailPage { error: Some(&msg), status: StatusCode::TOO_MANY_REQUESTS, ..Default::default() };
+                    check_email_page(&app, &device, &held.p, o).await
+                }
+                Err(e) if e.status.is_server_error() => server_error_page(&app, "Sign-up failed", &e.message),
+                Err(e) => {
+                    let o = EmailPage { changing: a == "set-email", ..bad(&e.message) };
+                    check_email_page(&app, &device, &held.p, o).await
+                }
+            };
+        }
+        _ => {}
+    }
+    if held.p.confirmed_at.is_some() {
+        return signup_email_continue(&app, &headers, ip, held.p).await;
+    }
+    let code = f.get("code").map(|c| c.trim()).unwrap_or_default();
+    if code.is_empty() {
+        return check_email_page(&app, &device, &held.p, bad(ps::ENTER_CODE)).await;
+    }
+    match ps::confirm(&app, held, ps::Proof::Code(code)).await {
+        Ok((Confirmed::Created | Confirmed::Already, held)) => signup_email_continue(&app, &headers, ip, held.p).await,
+        Ok((Confirmed::Wrong(left), held)) => {
+            check_email_page(&app, &device, &held.p, bad(&ps::wrong_code(left))).await
+        }
+        Ok((Confirmed::Locked, _)) => error_page(&app, StatusCode::BAD_REQUEST, "Sign-up cancelled", ps::LOCKED),
+        Ok((Confirmed::Expired | Confirmed::BadLink, _)) => {
+            error_page(&app, StatusCode::BAD_REQUEST, "Sign-up expired", ps::EXPIRED)
+        }
+        Err(e) => signup_failed(&app, &e),
+    }
+}
+
+fn signup_failed(app: &App, e: &XrpcError) -> Response {
+    match e.status.is_server_error() {
+        true => server_error_page(app, "Sign-up failed", &e.message),
+        false => error_page(
+            app,
+            StatusCode::BAD_REQUEST,
+            "Sign-up failed",
+            &format!("{} No account was created; please start again.", e.message.trim_end_matches('.')),
+        ),
+    }
+}
+
+/// The confirmed sign-up signs its browser in and goes on as a sign-up
+/// does: consent and back to the app, `/oauth/account`, or the account
+/// page app. Once: the row is spent.
+async fn signup_email_continue(
+    app: &App,
+    headers: &HeaderMap,
+    ip: Option<std::net::IpAddr>,
+    p: super::pending_signup::Pending,
+) -> Response {
+    if let Err(e) = super::pending_signup::drop_row(app, &p.did).await {
+        return server_error_page(app, "Sign-up failed", &e.message);
+    }
+    let alive = pending_request(app, &p).await.is_some();
+    if p.request_id.is_some() && !alive {
+        return account_ready_page(app, &p.handle);
+    }
+    if let Some(fed) = &p.federated {
+        let epoch = match crate::xrpc::auth_epoch(app, &p.did).await {
+            Ok(e) => e,
+            Err(e) => return server_error_page(app, "Sign-up failed", &e.message),
+        };
+        if let (Ok(acct), Some(prov)) = (app.account(&p.did).await, app.federated.providers.get(&fed.provider)) {
+            let device = device_cookie_id(headers);
+            let ctx =
+                super::signin::Ctx { ip, user_agent: super::signin::user_agent(headers), device_id: device.as_deref() };
+            let method = super::signin::Method::Federated(prov.name.clone(), None);
+            super::signin::record(app, &acct, method, None, &ctx).await;
+        }
+        let cred = crate::federated::auth_ref(&fed.iss, &fed.sub);
+        return federated_signed_up(app, headers, p.request_id.as_deref(), &p.did, epoch, cred, p.for_app).await;
+    }
+    let Some(rid) = p.request_id.as_deref() else { return account_ready_page(app, &p.handle) };
+    let flow = match load_flow(app, headers, Some(&store::request_uri(rid)), None).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(app),
+    };
+    signed_up(app, flow, &p.did, p.auth_cred()).await
+}
+
+fn account_ready_page(app: &App, handle: &str) -> Response {
+    let msg = format!("@{handle} was created. Go back to the app and sign in to continue.");
+    error_page(app, StatusCode::OK, "Your account is ready", &msg)
+}
+
+const LINK_GONE: &str =
+    "This link has expired, or its sign-up was cancelled, so no account was created. Please sign up again.";
+const LINK_STALE: &str =
+    "This link was replaced by a newer email. Use the code or the link in the newest email we sent.";
+
+/// The mailed link: a page with one button (the confirmation is a post),
+/// in any browser.
+async fn signup_link_get(State(app): AppState, Query(q): Query<HashMap<String, String>>) -> Response {
+    let (did, t) =
+        (q.get("id").map(String::as_str).unwrap_or_default(), q.get("t").map(String::as_str).unwrap_or_default());
+    let held = match super::pending_signup::load(&app, did).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return link_gone(&app, did).await,
+        Err(e) => return server_error_page(&app, "Sign-up failed", &e.message),
+    };
+    if held.p.confirmed_at.is_some() {
+        return confirmed_elsewhere_page(&app, &held.p.handle);
+    }
+    if now_secs() >= held.p.expires_at {
+        super::pending_signup::void(&app, &held.p, "expired").await;
+        return link_gone(&app, did).await;
+    }
+    if !super::pending_signup::link_ok(&app, &held.p, t) {
+        return error_page(&app, StatusCode::BAD_REQUEST, "This link no longer works", LINK_STALE);
+    }
+    let hidden = format!(
+        "<input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\">",
+        ou::html_escape(did),
+        ou::html_escape(t)
+    );
+    let body = ui::confirm_link(&app.config.brand, &server_name(&app), &held.p.handle, &held.p.email, &hidden);
+    html(&app, StatusCode::OK, body, &[], None)
+}
+
+/// No pending sign-up: an account made from it, or nothing.
+async fn link_gone(app: &App, did: &str) -> Response {
+    match super::server::account_if_exists(app, did).await {
+        Ok(Some(a)) if did.starts_with("did:") => account_ready_page(app, &a.handle),
+        _ => error_page(app, StatusCode::BAD_REQUEST, "This link has expired", LINK_GONE),
+    }
+}
+
+fn confirmed_elsewhere_page(app: &App, handle: &str) -> Response {
+    let msg = format!(
+        "Your account @{handle} is ready. Go back to the tab where you started signing up and choose Confirm to continue."
+    );
+    error_page(app, StatusCode::OK, "Email confirmed", &msg)
+}
+
+/// The link's button: the account is created. In the browser that started
+/// the sign-up it carries on here; anywhere else, back to that tab.
+async fn signup_link_post(
+    State(app): AppState,
+    super::moderation::ClientIp(ip): super::moderation::ClientIp,
+    headers: HeaderMap,
+    body: AxBytes,
+) -> Response {
+    use super::pending_signup::{self as ps, Confirmed};
+    // no CSRF token: the link's secret is the proof, which another site
+    // can't know; still only from this server's own page
+    if !same_origin_post(&app, &headers) {
+        return error_page(&app, StatusCode::FORBIDDEN, "Sign-up failed", "Please open the link from the email again.");
+    }
+    let f = form_fields(&body);
+    let (did, t) =
+        (f.get("id").map(String::as_str).unwrap_or_default(), f.get("t").map(String::as_str).unwrap_or_default());
+    let held = match ps::load(&app, did).await {
+        Ok(Some(h)) => h,
+        Ok(None) => return link_gone(&app, did).await,
+        Err(e) => return server_error_page(&app, "Sign-up failed", &e.message),
+    };
+    let mine = |p: &ps::Pending| device_cookie_id(&headers).is_some_and(|d| p.device_id.as_deref() == Some(d.as_str()));
+    match ps::confirm(&app, held, ps::Proof::Link(t)).await {
+        Ok((Confirmed::Created, held)) if mine(&held.p) => signup_email_continue(&app, &headers, ip, held.p).await,
+        Ok((Confirmed::Created | Confirmed::Already, held)) => confirmed_elsewhere_page(&app, &held.p.handle),
+        Ok((Confirmed::BadLink | Confirmed::Wrong(_), _)) => {
+            error_page(&app, StatusCode::BAD_REQUEST, "This link no longer works", LINK_STALE)
+        }
+        Ok((Confirmed::Locked, _)) => error_page(&app, StatusCode::BAD_REQUEST, "Sign-up cancelled", ps::LOCKED),
+        Ok((Confirmed::Expired, _)) => link_gone(&app, did).await,
+        Err(e) => signup_failed(&app, &e),
+    }
 }
 
 // ---------------------------------------------------------------- confirm sign-up

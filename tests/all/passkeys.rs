@@ -142,7 +142,7 @@ async fn registration_ceremony_checks() {
 use crate::oauth as o;
 
 /// A `data-*` attribute of the passkey form.
-fn attr(html: &str, name: &str) -> String {
+pub(crate) fn attr(html: &str, name: &str) -> String {
     let pat = format!("{name}=\"");
     let i = html.find(&pat).unwrap_or_else(|| panic!("no {name}: {html}")) + pat.len();
     html[i..i + html[i..].find('"').unwrap()].replace("&quot;", "\"").replace("&amp;", "&")
@@ -160,7 +160,7 @@ async fn oauth_register(s: &o::Srv, acct: &o::Account, key: &mut SoftKey) {
 }
 
 /// Posts an assertion the way the page's script does.
-async fn post_assertion(
+pub(crate) async fn post_assertion(
     s: &o::Srv,
     b: &mut o::Browser,
     path: &str,
@@ -1106,7 +1106,7 @@ async fn signup_methods_srv(f: impl FnOnce(&mut vlpds::server::Config)) -> o::Sr
 
 /// The sign-up page (prompt=create) and its "Create with a passkey" post:
 /// (request_uri, the page after it).
-async fn passkey_step(
+pub(crate) async fn passkey_step(
     s: &o::Srv,
     b: &mut o::Browser,
     f: &o::Flow<'_>,
@@ -1128,7 +1128,7 @@ async fn passkey_step(
 }
 
 /// What the passkey step's script hands `navigator.credentials.create`.
-fn creation_options(html: &str) -> J {
+pub(crate) fn creation_options(html: &str) -> J {
     json!({
         "rp": {"id": attr(html, "data-rp")},
         "user": {"id": attr(html, "data-user")},
@@ -1137,7 +1137,7 @@ fn creation_options(html: &str) -> J {
 }
 
 /// Posts a registration the way the passkey step's script does.
-async fn post_registration(s: &o::Srv, b: &mut o::Browser, ru: &str, html: &str, cred: &J) -> o::Page {
+pub(crate) async fn post_registration(s: &o::Srv, b: &mut o::Browser, ru: &str, html: &str, cred: &J) -> o::Page {
     let r = &cred["response"];
     let g = |v: &J| v.as_str().unwrap().to_string();
     let (id, cdj, att) = (g(&cred["rawId"]), g(&r["clientDataJSON"]), g(&r["attestationObject"]));

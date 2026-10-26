@@ -319,7 +319,9 @@ and counts only accounts created through that provider.
 
 **Email is always required**, since moderation and recovery run on it. At signup the form asks
 for it. With `trustEmail: true` and the provider's `email_verified` set, the address is prefilled and
-marked confirmed, as long as the user leaves the address unchanged. Otherwise the user confirms it by mail like any other account. The disposable-domain
+marked confirmed, as long as the user leaves the address unchanged. Otherwise the user confirms it by mail like any other account; with
+`--require-email-confirmation` that comes first, a code on a "Check your email" page before the account is created
+(see [Confirming the email before the account](email-and-moderation.md#confirming-the-email-before-the-account)). The disposable-domain
 policy and uniqueness apply either way. `trustEmail` is only for that. It never lets an
 identity find or take over an account.
 

@@ -366,6 +366,25 @@ pub(super) struct InviteClaim {
 /// then fails, else recorded ([`record_invite_use`]).
 pub(super) async fn claim_invite_use(app: &App, code: &str, did: &str, handle: &str) -> XResult<InviteClaim> {
     let unavailable = || XrpcError::bad("InvalidInviteCode", "Provided invite code not available");
+    let inv = usable_invite(app, code, handle).await?;
+    // recorded uses fill the low slots; a released claim can leave a gap
+    let used = (inv.uses.len() as i64).min(inv.available);
+    for slot in (used..inv.available).chain(0..used) {
+        let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
+        let payload = PutPayload::from(did.as_bytes().to_vec());
+        match app.store.raw.put_opts(&invite_slot_path(app, code, slot), payload, opts).await {
+            Ok(_) => return Ok(InviteClaim { code: code.to_string(), slot }),
+            Err(object_store::Error::AlreadyExists { .. }) => continue,
+            Err(e) => return Err(XrpcError::from_err(e)),
+        }
+    }
+    Err(unavailable())
+}
+
+/// [`claim_invite_use`]'s checks of the code for `handle`, claiming
+/// nothing: a sign-up that waits for its email checks first.
+pub(super) async fn usable_invite(app: &App, code: &str, handle: &str) -> XResult<InviteCode> {
+    let unavailable = || XrpcError::bad("InvalidInviteCode", "Provided invite code not available");
     let inv = get_invite(app, code).await?.ok_or_else(unavailable)?;
     if inv.disabled || inv.available <= inv.uses.len() as i64 {
         return Err(unavailable());
@@ -382,18 +401,7 @@ pub(super) async fn claim_invite_use(app: &App, code: &str, did: &str, handle: &
             }
         }
     }
-    // recorded uses fill the low slots; a released claim can leave a gap
-    let used = (inv.uses.len() as i64).min(inv.available);
-    for slot in (used..inv.available).chain(0..used) {
-        let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        let payload = PutPayload::from(did.as_bytes().to_vec());
-        match app.store.raw.put_opts(&invite_slot_path(app, code, slot), payload, opts).await {
-            Ok(_) => return Ok(InviteClaim { code: code.to_string(), slot }),
-            Err(object_store::Error::AlreadyExists { .. }) => continue,
-            Err(e) => return Err(XrpcError::from_err(e)),
-        }
-    }
-    Err(unavailable())
+    Ok(inv)
 }
 
 pub(super) async fn release_invite_use(app: &App, claim: InviteClaim) {

@@ -56,6 +56,7 @@ mod docs_site;
 mod dpop_resend;
 mod e2e_regressions;
 mod email_2fa;
+mod email_confirm;
 mod email_flows;
 mod export_limits;
 mod export_order;

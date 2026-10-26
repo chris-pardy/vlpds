@@ -764,6 +764,18 @@ struct Args {
     /// password only, as before.
     #[arg(long, env = "VLPDS_SIGNUP_METHODS")]
     signup_methods: bool,
+    /// Create an account only once its email is confirmed. A sign-up with
+    /// a password or passkey (and one with a sign-in provider that didn't
+    /// vouch for the address) waits as a pending sign-up, holding its
+    /// handle and email, until the 6-digit code or the link mailed to it
+    /// is used; nothing (no DID registration, repo or firehose event)
+    /// exists before that, and it lapses after 24 hours. Plain
+    /// com.atproto.server.createAccount sign-ups are refused (migrations
+    /// with service auth and the operator's admin token still work); the
+    /// account page signs up with vlpds.account.startSignup. Off: as
+    /// before.
+    #[arg(long, env = "VLPDS_REQUIRE_EMAIL_CONFIRMATION")]
+    require_email_confirmation: bool,
     /// Controlled accounts: accounts with controller DIDs instead of a
     /// password and an email, created and driven by their controllers
     /// (docs/controlled-accounts.md).
@@ -1670,6 +1682,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         suggest_signup_handle: args.suggest_signup_handle,
         confirm_signup: args.confirm_signup,
         signup_methods: args.signup_methods,
+        require_email_confirmation: args.require_email_confirmation,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")

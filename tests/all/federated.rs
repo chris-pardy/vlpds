@@ -1056,11 +1056,11 @@ async fn a_link_asks_for_an_account_and_its_token_expires() {
 // ---------------------------------------------------------------- P2: signup and the account page app
 
 /// The signup form's fields from its page.
-fn signup_fields(html: &str) -> (String, String) {
+pub(crate) fn signup_fields(html: &str) -> (String, String) {
     (hidden_field(html, "ticket").expect("ticket"), csrf_of(html))
 }
 
-async fn post_signup(s: &Srv, b: &mut Browser, html: &str, handle: &str, email: &str, invite: &str) -> Page {
+pub(crate) async fn post_signup(s: &Srv, b: &mut Browser, html: &str, handle: &str, email: &str, invite: &str) -> Page {
     let (ticket, csrf) = signup_fields(html);
     b.post(
         s,

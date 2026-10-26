@@ -441,9 +441,30 @@ limit!(
 );
 limit!(SPACE_NOTIFY_IN_DAY, 50, "space-notify-in-day", Did, "space.notifyRepoUpdate received, per writer", DAY, 10000);
 
+// --require-email-confirmation: each pending sign-up holds a handle, an
+// email and a reserved key for a day and mails its address.
+limit!(
+    SIGNUP_PENDING_IP,
+    51,
+    "signup-pending-ip",
+    Ip,
+    "sign-ups waiting for their email code (OAuth sign-up page, vlpds.account.startSignup), per IP",
+    HOUR,
+    5
+);
+limit!(
+    SIGNUP_MAIL_ADDRESS,
+    52,
+    "signup-mail-address",
+    Did,
+    "sign-up codes mailed to one address (first send, resends and email changes), from any IP",
+    DAY,
+    5
+);
+
 pub const DEFAULT_MAIL_DAILY_BUDGET: u32 = 900;
 
-pub const BUILTIN: [&Limit; 51] = [
+pub const BUILTIN: [&Limit; 53] = [
     &GLOBAL_IP,
     &GET_REPO,
     &CREATE_SESSION_DAY,
@@ -495,6 +516,8 @@ pub const BUILTIN: [&Limit; 51] = [
     &SPACE_WRITE_DAY,
     &SPACE_NOTIFY_IN_HOUR,
     &SPACE_NOTIFY_IN_DAY,
+    &SIGNUP_PENDING_IP,
+    &SIGNUP_MAIL_ADDRESS,
 ];
 
 /// A confidential client's backend calls these for all of its users from
@@ -504,8 +527,15 @@ const OAUTH_IP_PATHS: [&str; 3] = ["/oauth/par", "/oauth/token", "/oauth/revoke"
 /// Checked by the handler, which renders its own page on a 429.
 const OAUTH_FORM_PATHS: [&str; 3] = ["/oauth/authorize/sign-in", "/oauth/account/sign-in", "/oauth/authorize/sign-up"];
 
-/// Third-party sign-in's pages, any method: also checked by the handler.
-const FEDERATED_PATHS: [&str; 3] = ["/oauth/federated/start", "/oauth/federated/signup", "/oauth/account/unlink"];
+/// Third-party sign-in's pages and a pending sign-up's ("Check your
+/// email", the mailed link), any method: also checked by the handler.
+const FEDERATED_PATHS: [&str; 5] = [
+    "/oauth/federated/start",
+    "/oauth/federated/signup",
+    "/oauth/account/unlink",
+    "/oauth/sign-up/email",
+    "/oauth/sign-up/confirm",
+];
 
 pub const CREATE_POINTS: u32 = 3;
 pub const UPDATE_POINTS: u32 = 2;
@@ -514,7 +544,7 @@ pub const DELETE_POINTS: u32 = 1;
 fn ip_route_limits(path: &str) -> &'static [&'static Limit] {
     match path {
         "/xrpc/com.atproto.sync.getRepo" => &[&GET_REPO],
-        "/xrpc/com.atproto.server.createAccount" => &[&CREATE_ACCOUNT],
+        "/xrpc/com.atproto.server.createAccount" | "/xrpc/vlpds.account.startSignup" => &[&CREATE_ACCOUNT],
         "/xrpc/com.atproto.server.deleteAccount" => &[&DELETE_ACCOUNT],
         "/xrpc/com.atproto.server.requestPasswordReset" => &[&REQUEST_PASSWORD_RESET_DAY, &REQUEST_PASSWORD_RESET_HOUR],
         "/xrpc/com.atproto.server.resetPassword" => &[&RESET_PASSWORD],

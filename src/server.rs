@@ -123,6 +123,10 @@ pub struct Config {
     /// The OAuth sign-up page offers sign-in providers and a passkey, with
     /// the password as a fallback.
     pub signup_methods: bool,
+    /// Accounts are created only once their email is confirmed (pending
+    /// sign-ups, src/xrpc/pending_signup.rs); plain createAccount sign-ups
+    /// are refused.
+    pub require_email_confirmation: bool,
     /// Accounts with controller DIDs in place of a password and an email
     /// (docs/controlled-accounts.md).
     pub controlled_accounts: bool,
@@ -351,6 +355,7 @@ impl Default for Config {
             suggest_signup_handle: false,
             confirm_signup: false,
             signup_methods: false,
+            require_email_confirmation: false,
             controlled_accounts: false,
             controlled_accounts_per_controller: 50,
             invite_interval: None,

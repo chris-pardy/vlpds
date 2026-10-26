@@ -197,6 +197,7 @@ lazy!(RETENTION_DEAD_SEGMENTS: IntGauge = register_int_gauge!("vlpds_retention_d
 lazy!(RETENTION_DEAD_LOGS: IntGaugeVec = register_int_gauge_vec!("vlpds_retention_dead_logs", "Dead logs by state as of the last pass that checked them all: unfenced (no successor fenced it yet), needed (a shard's replay may still read it), pruning (segments inside the window, or deleting), fenced (pruned to its fence, which goes after --fence-retention)", &["state"]));
 
 lazy!(SIGNUPS: IntCounterVec = register_int_counter_vec!("vlpds_signups_total", "Sign-up attempts (createAccount, the OAuth sign-up form) by result: created, or refused for invite (missing or unusable invite code), email_policy (unsupported or disposable address), handle_policy (reserved or inappropriate handle), taken (handle or email already in use), invalid (other bad input), error (server-side failure)", &["result"]));
+lazy!(PENDING_SIGNUPS: IntCounterVec = register_int_counter_vec!("vlpds_pending_signups_total", "Sign-ups waiting for their email (--require-email-confirmation) by event: started, confirmed (the account was created), failed (its creation was refused), mail_refused (a code mail over a mail budget), locked (too many wrong codes), expired, cancelled, replaced (the same browser signed up again), error", &["event"]));
 lazy!(ACCOUNT_EVENTS: IntCounterVec = register_int_counter_vec!("vlpds_account_events_total", "Account lifecycle events: created (sign-ups and migrations in; not vlpds.admin.bulkCreate), deleted, deactivated, reactivated", &["event"]));
 lazy!(ACCOUNT_DELETIONS: IntCounterVec = register_int_counter_vec!("vlpds_account_deletions_total", "Accounts deleted, by reason: user (deleteAccount with an emailed token), admin (com.atproto.admin.deleteAccount), delete_after (the sweep, once a deactivated account's deleteAfter passed)", &["reason"]));
 lazy!(SCHEDULED_DELETION_PASSES: IntCounterVec = register_int_counter_vec!("vlpds_scheduled_deletion_passes_total", "Scheduled-deletion sweeps (deactivated accounts whose deleteAfter passed; every node, every 10 min, over its own shards) by result: ok, or error (a shard's scan or an account's deletion failed)", &["result"]));
@@ -533,6 +534,10 @@ static LABELLED_COUNTERS: &[(&LazyLock<IntCounterVec>, &[&str])] = &[
     (&IMPORT_ADMISSIONS, &["admitted", "waited", "rejected"]),
     (&IMPORT_GROWTHS, &["granted", "waited", "rejected"]),
     (&SIGNUPS, &["created", "invite", "email_policy", "handle_policy", "taken", "invalid", "error"]),
+    (
+        &PENDING_SIGNUPS,
+        &["started", "confirmed", "failed", "mail_refused", "locked", "expired", "cancelled", "replaced", "error"],
+    ),
     (&ACCOUNT_EVENTS, &["created", "deleted", "deactivated", "reactivated"]),
     (&ACCOUNT_DELETIONS, &["user", "admin", "delete_after"]),
     (&OAUTH_CONSENTS, &["full", "narrowed", "denied", "refused"]),
