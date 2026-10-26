@@ -85,6 +85,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize", get(authorize))
         .route("/oauth/authorize/sign-in", post(authorize_sign_in))
         .route("/oauth/authorize/sign-up", post(authorize_sign_up))
+        .route("/oauth/authorize/no-account", post(authorize_no_account))
         .route("/oauth/authorize/select", post(authorize_select))
         .route("/oauth/authorize/consent", post(authorize_consent))
         .route("/oauth/account", get(account_page))
@@ -1184,13 +1185,18 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
                 Err(e) => redirect_error(&app, &params, "server_error", &e.description),
             }
         }
-        Some("login") => login_page(&app, &flow, &hint, None, StatusCode::OK),
+        Some("login") => match no_account_for_hint(&app, &hint, hinted.is_some()).await {
+            Some(who) => confirm_no_account_page(&app, &flow, &who),
+            None => login_page(&app, &flow, &hint, None, StatusCode::OK),
+        },
         // prompt=create: the sign-up page (which links to sign-in)
         Some("create") => signup_page(&app, &flow, &new_signup(&app).await, None, StatusCode::OK),
         Some("select_account") if !accounts.is_empty() => chooser_page(&app, &flow, &accounts),
         _ => {
             if let Some((did, _)) = hinted {
                 consent_step(&app, flow, &did).await
+            } else if let Some(who) = no_account_for_hint(&app, &hint, false).await {
+                confirm_no_account_page(&app, &flow, &who)
             } else if !hint.is_empty() || accounts.is_empty() {
                 login_page(&app, &flow, &hint, None, StatusCode::OK)
             } else {
@@ -1236,6 +1242,8 @@ enum SignIn {
     NeedFactorErr(Pending, LoginError),
     /// (identifier to pre-fill, why)
     Failed(String, LoginError),
+    /// `--confirm-signup`: no account has this email or handle here.
+    NoAccount(String),
 }
 
 /// A sign-in waiting for its second factor, and what its page offers.
@@ -1370,6 +1378,7 @@ fn login_result(r: &Result<SignIn, OAuthError>) -> &'static str {
         }
         Ok(SignIn::Failed(_, LoginError::RateLimited)) => "rate_limited",
         Ok(SignIn::Failed(_, LoginError::Inactive)) => "inactive",
+        Ok(SignIn::NoAccount(_)) => "failed",
         Ok(SignIn::Failed(
             _,
             LoginError::Invalid
@@ -1472,7 +1481,11 @@ async fn sign_in_inner(
             return limited(ident);
         }
         let Some(did) = resolve_identifier(app, &ident).await else {
-            return invalid();
+            // on the OAuth page, offer to create it rather than a dead end
+            return match req.client_id.and(may_create(app, &ident)) {
+                Some(who) => Ok(SignIn::NoAccount(who)),
+                None => invalid(),
+            };
         };
         if rl::check(&[&rl::SIGN_IN_ACCOUNT], &did, 1).is_err() {
             sign_in_failed(app, req, For::Did(&did), R::RateLimited).await;
@@ -1793,6 +1806,7 @@ async fn authorize_sign_in(
         Ok(SignIn::NeedFactor(p)) => code_page(&app, &flow, &p, None),
         Ok(SignIn::NeedFactorErr(p, e)) => code_page(&app, &flow, &p, Some(e)),
         Ok(SignIn::Failed(ident, e)) => login_page(&app, &flow, &ident, Some(e.message()), e.status()),
+        Ok(SignIn::NoAccount(who)) => confirm_no_account_page(&app, &flow, &who),
         Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
             let ident = f.get("identifier").map(|s| s.trim().to_string()).unwrap_or_default();
             with_retry_after(login_page(&app, &flow, &ident, Some(BUSY_MESSAGE), e.status))
@@ -1903,6 +1917,160 @@ async fn authorize_sign_up(State(app): AppState, headers: HeaderMap, body: AxByt
         return server_error_page(&app, "Sign-up failed", &e.description);
     }
     consent_step(&app, flow, &acct.did).await
+}
+
+// ---------------------------------------------------------------- confirm sign-up
+
+/// `--confirm-signup`: the email or handle (a bare name qualified) as the
+/// confirmation page names it, when it's one this server could make an
+/// account for. Its existence isn't checked here.
+fn may_create(app: &App, ident: &str) -> Option<String> {
+    if !app.config.confirm_signup {
+        return None;
+    }
+    let ident = app.handle_domains.qualify(ident.trim().trim_start_matches('@').to_lowercase().as_str());
+    let ok = super::server::valid_email(&ident)
+        || app.handle_domains.under(&ident).is_some_and(|(label, _)| !label.contains('.'));
+    ok.then_some(ident)
+}
+
+/// A login_hint that names no account here: offered as a new account
+/// instead of a sign-in form for it. Each hint costs a pushed request,
+/// which `/oauth/par`'s per-IP limit counts.
+async fn no_account_for_hint(app: &App, hint: &str, hinted: bool) -> Option<String> {
+    let who = may_create(app, hint).filter(|_| !hinted)?;
+    resolve_identifier(app, &who).await.is_none().then_some(who)
+}
+
+/// The app as the confirmation page names it: its metadata's `client_name`,
+/// else its client_id's host (the page shows the client_id too).
+fn client_name(client: &Client) -> String {
+    if client.loopback {
+        return "A development app".into();
+    }
+    let named = client.metadata["client_name"].as_str().map(|n| n.trim()).filter(|n| !n.is_empty());
+    let name = named.map(String::from).unwrap_or_else(|| {
+        reqwest::Url::parse(&client.id).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()
+    });
+    name.chars().filter(|c| !c.is_control()).take(60).collect()
+}
+
+fn confirm_no_account_page(app: &App, flow: &Flow, who: &str) -> Response {
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    let ctx = flow.ctx(&csrf, &name);
+    let body = ui::confirm_signup(
+        &app.config.brand,
+        &ctx,
+        &ui::ConfirmSignup {
+            client_name: &client_name(&flow.client),
+            who,
+            provider: None,
+            action: "/oauth/authorize/no-account",
+            hidden: format!(
+                "{}<input type=\"hidden\" name=\"identifier\" value=\"{}\">",
+                ui::hidden(&ctx),
+                ou::html_escape(who)
+            ),
+            other: ("retry", "Try a different email or handle"),
+        },
+    );
+    flow.page(app, body)
+}
+
+/// The sign-up form for `ident`: its email, or its handle when it's free,
+/// and otherwise a suggested handle.
+async fn signup_for(app: &App, ident: &str) -> SignupValues {
+    let mut v = new_signup(app).await;
+    if super::server::valid_email(ident) {
+        v.email = ident.to_string();
+    } else if let Some((label, domain)) = app.handle_domains.under(ident) {
+        if !label.contains('.') && super::server::handle_free(app, ident).await {
+            (v.handle, v.domain) = (label.to_string(), domain);
+        }
+    }
+    v
+}
+
+/// The confirmation page's buttons: the sign-up form for that email or
+/// handle, or the sign-in form again with it filled in.
+async fn authorize_no_account(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
+    if !app.config.confirm_signup {
+        return error_page(&app, StatusCode::NOT_FOUND, "Not found", "Not found");
+    }
+    let (flow, f) = match form_flow(&app, &headers, &body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let ident = may_create(&app, f.get("identifier").map(String::as_str).unwrap_or_default()).unwrap_or_default();
+    match f.get("action").map(String::as_str) {
+        Some("create") => signup_page(&app, &flow, &signup_for(&app, &ident).await, None, StatusCode::OK),
+        _ => login_page(&app, &flow, &ident, None, StatusCode::OK),
+    }
+}
+
+/// A sign-in provider's new identity on the OAuth page asks first, unless
+/// the app asked for a new account (prompt=create).
+pub(super) async fn confirm_federated_signup(app: &App, request_id: Option<&str>) -> bool {
+    let Some(id) = request_id.filter(|_| app.config.confirm_signup) else { return false };
+    match store::get_request(app, id).await {
+        Ok(Some(r)) => r.params.prompt.as_deref() != Some("create"),
+        _ => false,
+    }
+}
+
+/// "Create a new account?" for a provider signup ticket. Its buttons post
+/// to the signup form's endpoint with the form's CSRF token.
+pub(super) async fn federated_confirm_page(
+    app: &App,
+    headers: &HeaderMap,
+    request_id: &str,
+    ticket: &str,
+    provider: &str,
+    who: &str,
+) -> Response {
+    let mut flow = match load_flow(app, headers, Some(&store::request_uri(request_id)), None).await {
+        Ok(f) => f,
+        Err(e) => return e.into_response(app),
+    };
+    // the request outlives this page and the form after it, as the ticket does
+    flow.req.expires_at = now_secs() + super::federated::SIGNUP_TTL;
+    if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    let (fcsrf, name) = (flow.csrf(app), server_name(app));
+    let csrf = csrf_token(app, &flow.device.id, &format!("fedsignup\0{ticket}"));
+    let body = ui::confirm_signup(
+        &app.config.brand,
+        &flow.ctx(&fcsrf, &name),
+        &ui::ConfirmSignup {
+            client_name: &client_name(&flow.client),
+            who,
+            provider: Some(provider),
+            action: "/oauth/federated/signup",
+            hidden: format!(
+                "<input type=\"hidden\" name=\"ticket\" value=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
+                ou::html_escape(ticket),
+                ou::html_escape(&csrf)
+            ),
+            other: ("existing", "Use an existing account"),
+        },
+    );
+    let mut r = flow.page(app, body);
+    r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+/// "Use an existing account": back to this request's sign-in page.
+pub(super) async fn federated_use_existing(app: &App, headers: &HeaderMap, request_id: &str) -> Response {
+    match load_flow(app, headers, Some(&store::request_uri(request_id)), None).await {
+        Ok(flow) => redirect_to(&format!(
+            "/oauth/authorize?client_id={}&request_uri={}&screen=sign-in",
+            ou::encode_uri_component(&flow.client.id),
+            ou::encode_uri_component(&flow.uri)
+        )),
+        Err(e) => e.into_response(app),
+    }
 }
 
 async fn authorize_select(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
@@ -2839,6 +3007,7 @@ pub(super) async fn federated_continue(
                 Ok(SignIn::NeedFactor(p)) => code_page(app, &flow, &p, None),
                 Ok(SignIn::NeedFactorErr(p, e)) => code_page(app, &flow, &p, Some(e)),
                 Ok(SignIn::Failed(ident, e)) => login_page(app, &flow, &ident, Some(e.message()), e.status()),
+                Ok(SignIn::NoAccount(who)) => confirm_no_account_page(app, &flow, &who),
                 Err(e) => server_error_page(app, "Sign-in failed", &e.description),
             }
         }
@@ -2988,6 +3157,7 @@ fn account_sign_in_response(
             e.code()
         )),
         Ok(SignIn::Failed(_, e)) => redirect_to(&format!("/oauth/account?add=1&error={}{ret}", e.code())),
+        Ok(SignIn::NoAccount(_)) => redirect_to(&format!("/oauth/account?add=1&error={}{ret}", LoginError::Invalid.code())),
         Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
             with_retry_after(error_page(app, e.status, "Sign-in failed", BUSY_MESSAGE))
         }

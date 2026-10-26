@@ -3481,6 +3481,11 @@ async fn handle_available(app: &App, handle: &str) -> XResult<bool> {
     Ok(app.resolve_handle(handle).await?.is_none())
 }
 
+/// `handle` (full) could be signed up for now.
+pub(super) async fn handle_free(app: &App, handle: &str) -> bool {
+    matches!(handle_available(app, handle).await, Ok(true))
+}
+
 const HANDLE_ADJECTIVES: &[&str] = &[
     "amber", "bold", "brave", "bright", "brisk", "calm", "clever", "cosmic", "cozy", "crisp", "daring", "dusky",
     "eager", "fancy", "fuzzy", "gentle", "giddy", "golden", "happy", "hidden", "jolly", "keen", "lively", "lucky",

@@ -117,6 +117,9 @@ pub struct Config {
     /// Fill in sign-up forms with a random available handle
     /// (`brave-otter-42`) the person can keep or change.
     pub suggest_signup_handle: bool,
+    /// Ask "Create a new account?" before an OAuth sign-in leads to one
+    /// (an unknown sign-in provider identity, email or handle).
+    pub confirm_signup: bool,
     /// Accounts with controller DIDs in place of a password and an email
     /// (docs/controlled-accounts.md).
     pub controlled_accounts: bool,
@@ -343,6 +346,7 @@ impl Default for Config {
             plc: Default::default(),
             invite_required: false,
             suggest_signup_handle: false,
+            confirm_signup: false,
             controlled_accounts: false,
             controlled_accounts_per_controller: 50,
             invite_interval: None,

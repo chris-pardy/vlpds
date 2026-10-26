@@ -1873,3 +1873,147 @@ async fn provider_on_the_authorize_url_skips_the_sign_in_page() {
     assert!(html.contains("name=\"identifier\""), "{html}");
     let _ = idp;
 }
+
+// ---------------------------------------------------------------- confirm sign-up
+
+/// `--confirm-signup` (and `--suggest-signup-handle`) with an open provider.
+async fn confirm_setup() -> Setup {
+    let s = spawn_with(|c| {
+        c.confirm_signup = true;
+        c.suggest_signup_handle = true;
+    })
+    .await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open", "trustEmail": true})).await;
+    let acct = create_account(&s, "fedc").await;
+    Setup { s, idp, acct }
+}
+
+/// The callback's redirect to "Create a new account?", followed.
+async fn confirm_page(s: &Srv, b: &mut Browser, callback: Page) -> (String, Page) {
+    let (st, h, body) = callback;
+    assert_eq!(st, 303, "{body}");
+    let to = location(&h);
+    assert!(to.starts_with("/oauth/federated/signup?ticket="), "{to}");
+    (to.clone(), b.get(s, &format!("{}{to}", s.base)).await)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_provider_identity_asks_before_creating_an_account() {
+    let Setup { s, idp, acct } = confirm_setup().await;
+    idp.state.lock().email = Some("newbie@example.com".into());
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let p = pkce();
+    let mut b = Browser::default();
+    let (ru, callback) = oauth_via_provider(&s, &mut b, &f, &p).await;
+    let (url, (st, h, html)) = confirm_page(&s, &mut b, callback).await;
+    assert_eq!(st, 200, "{html}");
+    assert_eq!(h.get("cache-control").unwrap(), "no-store");
+    assert!(html.contains("Create a new account?"), "{html}");
+    assert!(html.contains("<b>A development app</b> asked you to sign in with"), "{html}");
+    assert!(html.contains("as <b>newbie@example.com</b>") && html.contains("Use an existing account"), "{html}");
+    assert!(!html.contains("id=\"handle\""), "not the sign-up form yet: {html}");
+    // refresh (or back) shows it again
+    let (st, _, again) = b.get(&s, &format!("{}{url}", s.base)).await;
+    assert_eq!((st, csrf_of(&again)), (200, csrf_of(&html)));
+    // only in this browser
+    let (st, _, other) = Browser::default().get(&s, &format!("{}{url}", s.base)).await;
+    assert_eq!(st, 400, "{other}");
+    // its buttons need the CSRF token
+    let ticket = hidden_field(&html, "ticket").unwrap();
+    let (st, _, _) =
+        b.post(&s, "/oauth/federated/signup", &[("ticket", &ticket), ("csrf", "nope"), ("action", "create")]).await;
+    assert_eq!(st, 403);
+
+    // "Create a new account": the sign-up form, a suggested handle and the email
+    let (st, _, form) = b
+        .post(&s, "/oauth/federated/signup", &[("ticket", &ticket), ("csrf", &csrf_of(&html)), ("action", "create")])
+        .await;
+    assert_eq!(st, 200, "{form}");
+    assert!(form.contains("id=\"handle\"") && form.contains("value=\"newbie@example.com\""), "{form}");
+    let label = hidden_or_handle(&form);
+    assert!(!label.is_empty(), "{form}");
+    let (st, _, consent) = post_signup(&s, &mut b, &form, &label, "newbie@example.com", "").await;
+    assert_eq!(st, 200, "{consent}");
+    let did = hidden_field(&consent, "did").expect("consent names the new account");
+    assert_ne!(did, acct.did);
+    let t = consent_and_token(&s, &mut b, &f, &p, &ru, &consent, &did).await;
+    assert_eq!(session_of(&s, &key, &t).await["did"], json!(did));
+    // the ticket is spent: the page is gone
+    let (st, _, _) = b.get(&s, &format!("{}{url}", s.base)).await;
+    assert_eq!(st, 400);
+}
+
+fn hidden_or_handle(html: &str) -> String {
+    let i = html.find("id=\"handle\"").expect("a handle field");
+    let v = &html[i..];
+    let v = &v[v.find("value=\"").unwrap() + 7..];
+    v[..v.find('"').unwrap()].to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn use_an_existing_account_goes_back_to_sign_in_for_the_same_request() {
+    let Setup { s, idp, acct } = confirm_setup().await;
+    idp.state.lock().email = Some("other-address@example.com".into());
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let p = pkce();
+    let mut b = Browser::default();
+    let (ru, callback) = oauth_via_provider(&s, &mut b, &f, &p).await;
+    let (_, (_, _, html)) = confirm_page(&s, &mut b, callback).await;
+    let ticket = hidden_field(&html, "ticket").unwrap();
+    let (st, h, body) = b
+        .post(&s, "/oauth/federated/signup", &[("ticket", &ticket), ("csrf", &csrf_of(&html)), ("action", "existing")])
+        .await;
+    assert_eq!(st, 303, "{body}");
+    let to = location(&h);
+    assert!(to.contains("screen=sign-in") && to.contains(&vlpds::oauth::util::encode_uri_component(&ru)), "{to}");
+    let (st, _, login) = b.get(&s, &format!("{}{to}", s.base)).await;
+    assert_eq!(st, 200, "{login}");
+    assert!(login.contains("name=\"password\""), "{login}");
+    // sign in with the password, and on through consent to tokens
+    let (st, _, consent) = b.sign_in(&s, &ru, &csrf_of(&login), &acct.handle, PASSWORD).await;
+    assert_eq!(st, 200, "{consent}");
+    let t = consent_and_token(&s, &mut b, &f, &p, &ru, &consent, &acct.did).await;
+    assert_eq!(session_of(&s, &key, &t).await["did"], json!(acct.did));
+    // no account was made for the identity
+    let (st, _, again) = oauth_via_provider(&s, &mut Browser::default(), &f, &pkce()).await.1;
+    assert_eq!(st, 303, "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirm_signup_skips_prompt_create_and_linked_identities_and_is_off_by_default() {
+    let Setup { s, idp, acct } = confirm_setup().await;
+    idp.state.lock().email = Some("chose@example.com".into());
+    let key = DpopKey::new();
+    // prompt=create (the app's "Create account with …" button): straight to the form
+    let f = Flow::loopback("atproto", &key).with("prompt", "create");
+    let ru = f.request_uri(&s, &pkce(), "create").await;
+    let mut b = Browser::default();
+    let (st, h, _) = b.get(&s, &format!("{}&provider=example", f.authorize_url(&s, &ru))).await;
+    assert_eq!(st, 303);
+    let (st, _, html) = through_idp(&s, &mut b, &location(&h)).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("id=\"handle\"") && !html.contains("Create a new account?"), "{html}");
+
+    // an identity an account uses signs in as always
+    let mut b = Browser::default();
+    link(&s, &mut b, &acct).await;
+    let f = Flow::loopback("atproto", &key);
+    let (_, (st, _, html)) = oauth_via_provider(&s, &mut Browser::default(), &f, &pkce()).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Authorize access"), "{html}");
+
+    // off: the sign-up form at once, and no confirmation page
+    let s = spawn().await;
+    let idp = Idp::start().await;
+    add_provider(&s, &idp, "example", json!({"signup": "open"})).await;
+    let mut b = Browser::default();
+    let (_, (st, _, html)) = oauth_via_provider(&s, &mut b, &f, &pkce()).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("id=\"handle\"") && !html.contains("Create a new account?"), "{html}");
+    let ticket = hidden_field(&html, "ticket").unwrap();
+    let (st, _, _) = b.get(&s, &format!("{}/oauth/federated/signup?ticket={ticket}", s.base)).await;
+    assert_eq!(st, 404);
+}

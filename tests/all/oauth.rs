@@ -2257,3 +2257,173 @@ async fn a_bare_name_or_an_email_signs_in() {
         .unwrap();
     assert_eq!(r.status(), 401);
 }
+
+// ---------------------------------------------------------------- confirm sign-up
+
+fn is_confirm(html: &str) -> bool {
+    html.contains("Create a new account?") && !html.contains("name=\"password\"")
+}
+
+/// A field's value on a page (the first `id="{id}"`).
+fn value_of(html: &str, id: &str) -> String {
+    let i = html.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("no #{id}: {html}"));
+    let v = &html[i..];
+    let v = &v[v.find("value=\"").unwrap() + 7..];
+    v[..v.find('"').unwrap()].to_string()
+}
+
+async fn no_account_post(s: &Srv, b: &mut Browser, ru: &str, html: &str, action: &str) -> Page {
+    let ident = hidden_field(html, "identifier").expect("the identifier rides along");
+    b.post(
+        s,
+        "/oauth/authorize/no-account",
+        &[("request_uri", ru), ("csrf", &csrf_of(html)), ("identifier", &ident), ("action", action)],
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_email_asks_before_signing_up() {
+    let s = spawn_with(|c| {
+        c.confirm_signup = true;
+        c.suggest_signup_handle = true;
+    })
+    .await;
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key).with("login_hint", "typo@example.com");
+    let p = pkce();
+    let ru = f.request_uri(&s, &p, "hint").await;
+    let mut b = Browser::default();
+    let (st, _, html) = b.authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(is_confirm(&html), "{html}");
+    assert!(html.contains("There's no account for <b>typo@example.com</b> on 127.0.0.1"), "{html}");
+    assert!(html.contains("Try a different email or handle"), "{html}");
+    // refresh: the same page
+    let (st, _, again) = b.authorize(&s, &f, &ru).await;
+    assert!(st == 200 && is_confirm(&again), "{again}");
+    // the buttons are CSRF-checked form posts for this request
+    let (st, _, _) = b
+        .post(
+            &s,
+            "/oauth/authorize/no-account",
+            &[("request_uri", &ru), ("csrf", "nope"), ("identifier", "typo@example.com"), ("action", "create")],
+        )
+        .await;
+    assert_eq!(st, 403);
+    // another browser's post is refused as every form's is
+    let (st, h, _) = no_account_post(&s, &mut Browser::default(), &ru, &html, "create").await;
+    assert_eq!(st, 303, "another browser");
+    assert_eq!(location_params(&h).1["error"], "access_denied");
+    // "Try a different email or handle": the sign-in form, the address kept to fix
+    let (st, _, login) = no_account_post(&s, &mut b, &ru, &html, "retry").await;
+    assert_eq!(st, 200, "{login}");
+    assert!(login.contains("name=\"identifier\" value=\"typo@example.com\"") && login.contains("name=\"password\""));
+    // "Create a new account": the sign-up form with that email and a suggested handle
+    let (st, _, form) = no_account_post(&s, &mut b, &ru, &html, "create").await;
+    assert_eq!(st, 200, "{form}");
+    assert_eq!(value_of(&form, "email"), "typo@example.com");
+    let label = value_of(&form, "handle");
+    assert!(!label.is_empty(), "{form}");
+    let (st, _, consent) = b
+        .post(
+            &s,
+            "/oauth/authorize/sign-up",
+            &[
+                ("request_uri", &ru),
+                ("csrf", &csrf_of(&form)),
+                ("handle", &label),
+                ("email", "typo@example.com"),
+                ("password", PASSWORD),
+                ("action", "sign-up"),
+            ],
+        )
+        .await;
+    assert_eq!(st, 200, "{consent}");
+    assert!(consent.contains("Authorize access"), "{consent}");
+    let did = hidden_field(&consent, "did").unwrap();
+    let (st, h, _) = b
+        .post(
+            &s,
+            "/oauth/authorize/consent",
+            &[("request_uri", &ru), ("csrf", &csrf_of(&consent)), ("did", &did), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(st, 303);
+    let (_, q) = location_params(&h);
+    tokens(&exchange(&s, &f, &q["code"], &p, &[]).await);
+
+    // now it exists: the hint signs in as usual
+    let ru = f.request_uri(&s, &pkce(), "known").await;
+    let (st, _, html) = Browser::default().authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200);
+    assert!(html.contains("name=\"identifier\" value=\"typo@example.com\"") && !is_confirm(&html), "{html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_name_asks_before_signing_up() {
+    let s = spawn_with(|c| c.confirm_signup = true).await;
+    let acct = create_account(&s, "known").await;
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key);
+    let ru = f.request_uri(&s, &pkce(), "typed").await;
+    let mut b = Browser::default();
+    let (_, _, login) = b.authorize(&s, &f, &ru).await;
+    // a bare name typed on the sign-in page is a handle here
+    let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&login), "nobody-here", "whatever-password").await;
+    assert_eq!(st, 200, "{html}");
+    assert!(is_confirm(&html) && html.contains("<b>nobody-here.vlpds.test</b>"), "{html}");
+    let (st, _, form) = no_account_post(&s, &mut b, &ru, &html, "create").await;
+    assert_eq!(st, 200, "{form}");
+    assert_eq!((value_of(&form, "handle"), value_of(&form, "email")), ("nobody-here".into(), String::new()));
+
+    // as login_hint too
+    let fh = Flow::loopback("atproto", &key).with("login_hint", "nobody-here");
+    let ru2 = fh.request_uri(&s, &pkce(), "hinted").await;
+    let (_, _, html) = Browser::default().authorize(&s, &fh, &ru2).await;
+    assert!(is_confirm(&html), "{html}");
+
+    // an account that exists never sees it: a wrong password is just wrong
+    let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&form), &acct.handle, "wrong-password").await;
+    assert_eq!(st, 401);
+    assert!(html.contains("Invalid handle or password") && !is_confirm(&html), "{html}");
+    let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&form), "known@example.com", "wrong-password").await;
+    assert!(st == 401 && !is_confirm(&html), "{html}");
+    // nor a handle on some other server, or a DID
+    for other in ["someone.example.org", "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"] {
+        let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&form), other, "whatever-password").await;
+        assert!(st == 401 && !is_confirm(&html), "{other}: {html}");
+    }
+    // the right password still signs in
+    let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&form), &acct.handle, PASSWORD).await;
+    assert!(st == 200 && html.contains("Authorize access"), "{html}");
+
+    // prompt=create: the app's own "Create account" button, no question
+    let fc = Flow::loopback("atproto", &key).with("prompt", "create").with("login_hint", "nobody-here");
+    let ru = fc.request_uri(&s, &pkce(), "create").await;
+    let (_, _, html) = Browser::default().authorize(&s, &fc, &ru).await;
+    assert!(html.contains("id=\"handle\"") && !is_confirm(&html), "{html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_confirm_signup_an_unknown_identifier_is_a_sign_in_error() {
+    let s = spawn().await;
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key).with("login_hint", "typo@example.com");
+    let ru = f.request_uri(&s, &pkce(), "off").await;
+    let mut b = Browser::default();
+    let (st, _, html) = b.authorize(&s, &f, &ru).await;
+    assert_eq!(st, 200);
+    assert!(html.contains("name=\"identifier\" value=\"typo@example.com\"") && !is_confirm(&html), "{html}");
+    let (st, _, html2) = b.sign_in(&s, &ru, &csrf_of(&html), "nobody-here", "whatever-password").await;
+    assert_eq!(st, 401);
+    assert!(html2.contains("Invalid handle or password") && !is_confirm(&html2), "{html2}");
+    let (st, _, _) = b
+        .post(
+            &s,
+            "/oauth/authorize/no-account",
+            &[("request_uri", &ru), ("csrf", &csrf_of(&html)), ("identifier", "nobody-here"), ("action", "create")],
+        )
+        .await;
+    assert_eq!(st, 404);
+}

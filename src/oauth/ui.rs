@@ -225,7 +225,7 @@ pub struct Ctx<'a> {
     pub server_name: &'a str,
 }
 
-fn hidden(ctx: &Ctx) -> String {
+pub fn hidden(ctx: &Ctx) -> String {
     format!(
         "<input type=\"hidden\" name=\"request_uri\" value=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">",
         e(ctx.request_uri),
@@ -657,6 +657,57 @@ pub fn federated_signup(br: &Brand, ctx: Option<&Ctx>, f: &FederatedSignup) -> S
 <button type=\"submit\" class=\"back\" name=\"action\" value=\"deny\" formnovalidate>Cancel</button></div></form>",
     );
     page(br, "Create an account", &b)
+}
+
+/// "Create a new account?" (`--confirm-signup`): asked before an OAuth
+/// sign-in leads to a new account, so nobody makes one by accident.
+pub struct ConfirmSignup<'a> {
+    /// The app, as its metadata names it.
+    pub client_name: &'a str,
+    /// The email or handle that has no account, or the provider's name for
+    /// the person (their email at it).
+    pub who: &'a str,
+    /// Signed in with this provider: the identity is what's new.
+    pub provider: Option<&'a str>,
+    /// Where both buttons post, with these hidden fields (CSRF included).
+    pub action: &'a str,
+    pub hidden: String,
+    /// The second button: (value of `action`, label).
+    pub other: (&'a str, &'a str),
+}
+
+pub fn confirm_signup(br: &Brand, ctx: &Ctx, f: &ConfirmSignup) -> String {
+    let server = e(ctx.server_name);
+    let mut b = format!(
+        "<h1>Create a new account?</h1><p><b>{}</b> asked you to sign in with {server}.</p>{}",
+        e(f.client_name),
+        client_block(ctx)
+    );
+    match f.provider {
+        Some(p) => b.push_str(&format!(
+            "<p>You're signed in to {} as <b>{}</b>, but there's no account for it on {server} yet.</p>",
+            e(p),
+            e(f.who)
+        )),
+        None => b.push_str(&format!("<p>There's no account for <b>{}</b> on {server}.</p>", e(f.who))),
+    }
+    // two full-width choices, the new account first
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"{}\">{}<div class=\"fed\">\
+<button type=\"submit\" class=\"primary wide\" name=\"action\" value=\"create\">Create a new account</button>\
+<button type=\"submit\" class=\"wide\" name=\"action\" value=\"{}\">{}</button></div></form>",
+        e(f.action),
+        f.hidden,
+        e(f.other.0),
+        e(f.other.1)
+    ));
+    if let Some(p) = f.provider {
+        b.push_str(&format!(
+            "<p class=\"alt\">Already have an account? Use it, then add {} to it from your account's sign-in methods.</p>",
+            e(p)
+        ));
+    }
+    page(br, "Create a new account?", &b)
 }
 
 pub fn chooser(br: &Brand, ctx: &Ctx, accounts: &[(String, String)]) -> String {

@@ -299,6 +299,16 @@ also shows "Sign in with …" buttons. Such an account has no password until an 
 its identity can't be unlinked while it is the only way in. Until a reset sets a password, deleting the
 account, removing a passkey or reactivating a deactivated account needs an email reset first.
 
+`--confirm-signup` asks first, so nobody makes an account by accident: on the OAuth page a new identity
+gets "Create a new account?" naming the app and the provider's email, with **Create a new account**
+(the form) and **Use an existing account** (back to the sign-in page for the same request; the identity
+can be added to that account later). An email, handle or bare name with no account, as `login_hint` or
+typed on the sign-in page, gets the same question instead of "Invalid handle or password", with
+**Try a different email or handle**. `prompt=create` skips it: the app already asked. The cost is that
+the page says an email has no account here, which createAccount's "Email already taken" already tells
+anyone who asks; each answer costs a pushed request or a sign-in attempt, both rate limited. It's off
+by default.
+
 Keep `signupsPerDay` low for an `open` provider that hands out throwaway accounts. Its cap is cluster-wide
 and counts only accounts created through that provider.
 

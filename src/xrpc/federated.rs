@@ -63,7 +63,7 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/oauth/federated/start", get(start_flow))
         .route("/oauth/federated/callback/{provider}", get(callback_get).post(callback_post))
-        .route("/oauth/federated/signup", post(signup_post))
+        .route("/oauth/federated/signup", get(signup_get).post(signup_post))
 }
 
 pub fn internal_routes() -> Router<Arc<App>> {
@@ -1023,18 +1023,29 @@ async fn signup_ticket(
         Ok(_) => return page(app, StatusCode::INTERNAL_SERVER_ERROR, "Please try again."),
         Err(e) => return page(app, e.status, &e.message),
     }
+    // --confirm-signup: "Create a new account?" first, at a URL that
+    // survives back and refresh (this callback's state is spent)
+    if super::oauth::confirm_federated_signup(app, st.request_id.as_deref()).await {
+        return see_other(&format!("/oauth/federated/signup?ticket={ticket}"));
+    }
+    signup_form(app, headers, p, &row, &ticket).await
+}
+
+/// The signup form for a ticket: a suggested handle, the provider's email.
+async fn signup_form(app: &App, headers: &HeaderMap, p: &Provider, st: &FedState, ticket: &str) -> Response {
+    let id = st.identity.as_ref();
     let v = super::oauth::SignupValues {
         handle: super::server::suggested_signup_handle(app).await,
         domain: String::new(),
-        email: id.email.clone().unwrap_or_default(),
+        email: id.and_then(|i| i.email.clone()).unwrap_or_default(),
         invite_code: String::new(),
     };
-    let verified = p.trust_email && id.email_verified;
+    let verified = p.trust_email && id.is_some_and(|i| i.email_verified);
     super::oauth::federated_signup_page(
         app,
         headers,
         st.request_id.as_deref(),
-        &ticket,
+        ticket,
         &p.name,
         &v,
         verified,
@@ -1043,6 +1054,57 @@ async fn signup_ticket(
         StatusCode::OK,
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct TicketQ {
+    #[serde(default)]
+    ticket: String,
+}
+
+/// `--confirm-signup`'s "Create a new account?" for an OAuth page's signup
+/// ticket: this browser's, current, and still allowed by the provider.
+async fn signup_get(State(app): AppState, headers: HeaderMap, Query(q): Query<TicketQ>) -> Response {
+    if !enabled(&app) || !app.config.confirm_signup {
+        return not_found();
+    }
+    let ticket = q.ticket;
+    let st = match signup_ticket_row(&app, &headers, &ticket).await {
+        Ok((st, _)) => st,
+        Err(r) => return r,
+    };
+    let (Some(id), Some(p), Some(request_id)) =
+        (st.identity.as_ref(), app.federated.providers.get(&st.provider), st.request_id.as_deref())
+    else {
+        return refused(&app, "sign_in", EXPIRED);
+    };
+    if p.issuer != id.iss || p.signup == cfg::Signup::Off {
+        return refused(&app, "sign_in", "Signing up this way is no longer offered here.");
+    }
+    let who = id.email.as_deref().or(id.display.as_deref()).unwrap_or("this account");
+    super::oauth::federated_confirm_page(&app, &headers, request_id, &ticket, &p.name, who).await
+}
+
+/// A signup ticket's row, when it's current and this browser's: the
+/// state and its raw value (for the compare-and-delete that spends it).
+#[allow(clippy::result_large_err)]
+async fn signup_ticket_row(app: &App, headers: &HeaderMap, ticket: &str) -> Result<(FedState, Bytes), Response> {
+    if !valid_state(ticket) {
+        return Err(refused(app, "sign_in", EXPIRED));
+    }
+    let raw = match app.get_private(&state_routing(ticket), STATE_ROW).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Err(refused(app, "sign_in", EXPIRED)),
+        Err(e) => return Err(page(app, e.status, &e.message)),
+    };
+    let st = match serde_json::from_slice::<FedState>(&raw) {
+        Ok(st) if st.purpose == "signup" && st.expires_at >= super::server::now_secs() as i64 => st,
+        _ => return Err(refused(app, "sign_in", EXPIRED)),
+    };
+    if super::oauth::device_cookie_id(headers).is_none_or(|d| d != st.device_id) {
+        return Err(refused(app, "sign_in", "This sign-up was started in another browser. Please start again here."));
+    }
+    Ok((st, raw))
 }
 
 /// The signup form: the ticket must be this browser's and current, the
@@ -1064,23 +1126,12 @@ async fn signup_post(
         crate::oauth::util::parse_form(std::str::from_utf8(&body).unwrap_or("")).into_iter().collect();
     let field = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
     let ticket = field("ticket");
-    if !valid_state(&ticket) {
-        return refused(&app, "sign_in", EXPIRED);
-    }
     let routing = state_routing(&ticket);
-    let raw = match app.get_private(&routing, STATE_ROW).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return refused(&app, "sign_in", EXPIRED),
-        Err(e) => return page(&app, e.status, &e.message),
+    let (st, raw) = match signup_ticket_row(&app, &headers, &ticket).await {
+        Ok(x) => x,
+        Err(r) => return r,
     };
-    let st = match serde_json::from_slice::<FedState>(&raw) {
-        Ok(st) if st.purpose == "signup" && st.expires_at >= super::server::now_secs() as i64 => st,
-        _ => return refused(&app, "sign_in", EXPIRED),
-    };
-    let Some(device) = super::oauth::device_cookie_id(&headers).filter(|d| *d == st.device_id) else {
-        return refused(&app, "sign_in", "This sign-up was started in another browser. Please start again here.");
-    };
-    let csrf = super::oauth::device_csrf(&app, &device, &format!("fedsignup\0{ticket}"));
+    let csrf = super::oauth::device_csrf(&app, &st.device_id, &format!("fedsignup\0{ticket}"));
     if !crate::auth::ct_eq(field("csrf").as_bytes(), csrf.as_bytes()) {
         return page(&app, StatusCode::FORBIDDEN, "Invalid or missing CSRF token.");
     }
@@ -1099,6 +1150,13 @@ async fn signup_post(
             super::oauth::LoginError::Federated,
         )
         .await;
+    }
+    // "Create a new account?" (--confirm-signup) answered
+    match (field("action").as_str(), st.request_id.as_deref()) {
+        ("create", _) => return signup_form(&app, &headers, &p, &st, &ticket).await,
+        ("existing", Some(id)) => return super::oauth::federated_use_existing(&app, &headers, id).await,
+        ("existing", None) => return refused(&app, "sign_in", EXPIRED),
+        _ => {}
     }
     let v = super::oauth::SignupValues {
         handle: field("handle").trim_start_matches('@').to_ascii_lowercase(),

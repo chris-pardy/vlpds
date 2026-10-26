@@ -750,6 +750,14 @@ struct Args {
     /// person can keep or change.
     #[arg(long, env = "VLPDS_SUGGEST_SIGNUP_HANDLE")]
     suggest_signup_handle: bool,
+    /// Ask before an OAuth sign-in makes a new account: a sign-in provider
+    /// identity no account uses, or an email or handle here that has no
+    /// account, gets a "Create a new account?" page naming the app instead
+    /// of the sign-up form or a sign-in error. Telling someone there's no
+    /// account for an email reveals that it isn't registered (createAccount
+    /// already says when one is), so it's off by default.
+    #[arg(long, env = "VLPDS_CONFIRM_SIGNUP")]
+    confirm_signup: bool,
     /// Controlled accounts: accounts with controller DIDs instead of a
     /// password and an email, created and driven by their controllers
     /// (docs/controlled-accounts.md).
@@ -1654,6 +1662,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         plc: plc_config(&args)?,
         invite_required: args.invite_required,
         suggest_signup_handle: args.suggest_signup_handle,
+        confirm_signup: args.confirm_signup,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
