@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { QR } from '../../components/QR'
 import { Confirm, CopyText, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner, Status } from '../../components/ui'
 import { fmtTime } from '../../lib/format'
-import { useAction, useLoad, useSession } from '../../lib/hooks'
+import { useAction, useActingAsCharacter, useLoad, useSession } from '../../lib/hooks'
 import { Link } from '../../lib/router'
 import { acall, call, selfCaller, setSession, type Caller } from '../../lib/xrpc'
 import { RecoveryKeys } from './RecoveryKeys'
@@ -12,6 +12,15 @@ import { Passkeys, RecoveryCodes, SavedCodes } from './Passkeys'
 
 export function Security() {
   const [ver, setVer] = useState(0)
+  // a character signs in only through its controller: no sign-in methods of its own
+  if (useActingAsCharacter())
+    return (
+      <>
+        <PageHead title="Security" desc="Passwords games and apps sign this character in with, and the apps connected to it." />
+        <AppPasswords desc="Passwords a game or app signs this character in with, using its handle. They act as this character only, never as you, and can't change its handle or identity." />
+        <ConnectedApps />
+      </>
+    )
   return (
     <>
       <PageHead title="Security" desc="Passkeys and two-factor sign-in, where you've signed in, your recovery key, passwords for apps, and the apps you've connected." />

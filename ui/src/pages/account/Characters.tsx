@@ -1,19 +1,29 @@
-import { useMemo, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
 import { fmtTime } from '../../lib/format'
 import { useAction, useLoad } from '../../lib/hooks'
-import { Link } from '../../lib/router'
-import { acall, call, sessionCaller } from '../../lib/xrpc'
-import { ProfileEditor } from './Profile'
-import { AppPasswords } from './Security'
+import { navigate } from '../../lib/router'
+import { call, getOwnerSession, ocall, setActing } from '../../lib/xrpc'
 
 // Controlled accounts (--controlled-accounts): accounts this one controls, with no password
 // or email of their own, such as a game's characters.
 
 export type Character = { did: string; handle: string; controllers: string[]; createdAt: string; active: boolean }
 
+/** The signed-in account's characters, whichever account is active. */
 export function listCharacters(): Promise<{ accounts: Character[]; limit: number }> {
-  return acall('vlpds.account.listControlledAccounts')
+  return ocall('vlpds.account.listControlledAccounts')
+}
+
+/**
+ * Makes `did` the active account: a session of the character (its controller's full session
+ * starts it), or the signed-in account itself.
+ */
+export async function switchTo(did: string) {
+  const o = getOwnerSession()
+  if (!o || did === o.did) return setActing(null)
+  const out = await ocall('vlpds.account.createControlledSession', { body: { account: did } })
+  setActing(out)
 }
 
 /** Whether this server has controlled accounts (describeServer's vlpds.controlledAccounts). */
@@ -31,7 +41,7 @@ export function Characters() {
   const [name, setName] = useState('')
   const [created, setCreated] = useState<string>()
   const create = useAction(async () => {
-    const r = await acall('vlpds.account.createControlledAccount', {
+    const r = await ocall('vlpds.account.createControlledAccount', {
       body: { handle: handle.trim(), ...(name.trim() ? { displayName: name.trim() } : {}) },
     })
     setCreated(r.handle)
@@ -44,6 +54,10 @@ export function Characters() {
     setCreated(undefined)
     void create.run()
   }
+  const sw = useAction(async (did: string) => {
+    await switchTo(did)
+    navigate('/account/profile')
+  })
   const accounts = list.data?.accounts ?? []
   const limit = list.data?.limit ?? 0
   const full = limit > 0 && accounts.length >= limit
@@ -51,10 +65,10 @@ export function Characters() {
     <>
       <PageHead
         title="Characters"
-        desc="Accounts you control, such as a game's characters. They have no password or email of their own: you edit them here, and games sign them in with an app password you make on the character."
+        desc="Accounts you control, such as a game's characters. They have no password or email of their own. Switch to one (here or at the top left) to edit its profile, records and app passwords; games sign a character in with one of its app passwords."
       />
       <Panel title="Your characters" id="characters" flush={accounts.length > 0}>
-        <ErrorNotice error={list.error} />
+        <ErrorNotice error={list.error || sw.error} />
         {list.loading && !list.data ? (
           <Loading />
         ) : accounts.length === 0 ? (
@@ -78,9 +92,9 @@ export function Characters() {
                     </td>
                     <td className="nowrap">{fmtTime(a.createdAt)}</td>
                     <td className="num">
-                      <Link className="btn sm" to={`/account/characters/${encodeURIComponent(a.did)}`}>
-                        Edit profile
-                      </Link>
+                      <button type="button" className="btn sm" disabled={sw.busy} onClick={() => sw.run(a.did)}>
+                        Switch to
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -111,38 +125,10 @@ export function Characters() {
           </form>
         )}
         <p className="small muted">
-          {limit > 0 ? `Up to ${limit} characters. ` : ''}A game signs a character in with its handle and an app password made on the character's
-          page: it acts as that character only, never as you.
+          {limit > 0 ? `Up to ${limit} characters. ` : ''}A game signs a character in with its handle and one of its app passwords (switch to
+          the character, then Security): it acts as that character only, never as you.
         </p>
       </Panel>
-    </>
-  )
-}
-
-/** One character's profile and app passwords, edited through a session of it this account starts. */
-export function CharacterProfile({ did }: { did: string }) {
-  const sess = useLoad(() => acall('vlpds.account.createControlledSession', { body: { account: did } }), [did])
-  const caller = useMemo(() => (sess.data ? sessionCaller(sess.data) : undefined), [sess.data])
-  const handle = sess.data?.handle
-  return (
-    <>
-      <PageHead
-        title={handle ? `@${handle}` : 'Character'}
-        desc="This character's name, bio and pictures, and the app passwords games sign it in with."
-        crumbs={[{ to: '/account/characters', label: 'Characters' }]}
-      />
-      <ErrorNotice error={sess.error} />
-      {caller ? (
-        <>
-          <ProfileEditor did={did} caller={caller} />
-          <AppPasswords
-            caller={caller}
-            desc="Passwords a game or app signs this character in with, using the character's handle. They act as this character only, never as you, and can't change its handle or identity."
-          />
-        </>
-      ) : (
-        !sess.error && <Loading />
-      )}
     </>
   )
 }

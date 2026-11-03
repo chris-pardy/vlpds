@@ -62,8 +62,9 @@ audited as `controlled.limit`), or from the console's account page, next to the 
 
 A controlled account is otherwise a full account, and a game signs it in the way any app without
 OAuth signs any account in: with an **app password of the character's own**, so any atproto client
-library works unchanged. The controller makes it through a session of the character (the account
-app's character page, or `createControlledSession` below, then the standard method):
+library works unchanged. The controller makes it through a session of the character (in the account
+app, switch to the character and open Security; or `createControlledSession` below, then the
+standard method):
 
 ```json
 POST /xrpc/com.atproto.server.createAppPassword        (as the character)
@@ -96,9 +97,16 @@ to learn a second notion of who the caller is.
 ## The controller's own session
 
 `vlpds.account.createControlledSession { account }` with the controller's full session returns a
-**full** session of the character, as if it had signed in with a password. The account app's
-Characters page uses it to edit a character's profile; it is also how a controller runs account
-operations on a character (a PLC operation to move it, deleting it).
+**full** session of the character, as if it had signed in with a password. It is also how a
+controller runs account operations on a character (a PLC operation to move it).
+
+The account app's **Acting as** switcher (top left, once the signed-in account has characters)
+uses it: picking a character makes every page act as that character, with the signed-in
+account's session kept beside it (the character's lives in the tab's sessionStorage like the
+other). A character's pages leave out what it can't have: Characters, its email, two-factor,
+passkeys, sign-in methods and password (its Security page is its app passwords and connected
+apps). Deleting a character isn't offered yet: `deleteAccount` needs a password, which a
+character doesn't have.
 
 ## Controllers on other servers
 

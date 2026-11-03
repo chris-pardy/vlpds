@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { getAdminOperator, getAdminUnlock, getSession, subscribeAdmin, subscribeSession } from './xrpc'
+import { getAdminOperator, getAdminUnlock, getOwnerSession, getSession, subscribeAdmin, subscribeSession } from './xrpc'
 
+/** The active account's session: a character its controller is working on, else the signed-in account's. */
 export const useSession = () => useSyncExternalStore(subscribeSession, getSession)
+/** The signed-in account's session, whichever account is active. */
+export const useOwnerSession = () => useSyncExternalStore(subscribeSession, getOwnerSession)
+/** Whether the active account is a character of the signed-in one. */
+export const useActingAsCharacter = () => {
+  const s = useSession()
+  const o = useOwnerSession()
+  return !!s && !!o && s.did !== o.did
+}
 /** The token or a proxy's sign-in; null while the console is locked. */
 export const useAdminUnlock = () => useSyncExternalStore(subscribeAdmin, getAdminUnlock)
 /** The operator a proxy signed in, if that's how the console is unlocked. */

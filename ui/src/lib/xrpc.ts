@@ -78,32 +78,72 @@ export async function call<T = any>(nsid: string, o: CallOpts = {}): Promise<T> 
 
 // ---------------------------------------------------------------- session store
 
-const SKEY = 'vlpds.session'
-const listeners = new Set<() => void>()
-let session: Session | null = load()
+// Two sessions: the account that signed in (`owner`), and while its controller works on one of
+// its characters, a session of that character (`acting`, vlpds.account.createControlledSession).
+// Everything the pages do goes through the active one: the character's if there is one.
 
-function load(): Session | null {
+const SKEY = 'vlpds.session'
+const CKEY = 'vlpds.acting'
+const listeners = new Set<() => void>()
+let owner: Session | null = load(SKEY)
+let acting: Session | null = owner ? load(CKEY) : null
+
+function load(key: string): Session | null {
   try {
-    const s = sessionStorage.getItem(SKEY)
+    const s = sessionStorage.getItem(key)
     return s ? JSON.parse(s) : null
   } catch {
     return null
   }
 }
 
-export function getSession() {
-  return session
-}
-
-export function setSession(s: Session | null) {
-  session = s
+function store(key: string, s: Session | null) {
   try {
-    if (s) sessionStorage.setItem(SKEY, JSON.stringify(s))
-    else sessionStorage.removeItem(SKEY)
+    if (s) sessionStorage.setItem(key, JSON.stringify(s))
+    else sessionStorage.removeItem(key)
   } catch {
     /* storage blocked: memory only */
   }
+}
+
+function changed() {
   listeners.forEach((l) => l())
+}
+
+/** The active session: the character being worked on, else the signed-in account. */
+export function getSession() {
+  return acting ?? owner
+}
+
+/** The account that signed in, whichever account is active. */
+export function getOwnerSession() {
+  return owner
+}
+
+/**
+ * Sets the active session. A new sign-in (another DID, or none while no character is active)
+ * replaces the signed-in account; with a character active, its own updates stay on it and `null`
+ * (it was deleted or its session ended) goes back to the signed-in account.
+ */
+export function setSession(s: Session | null) {
+  if (acting && (s === null || s.did === acting.did)) {
+    acting = s
+    store(CKEY, s)
+  } else {
+    owner = s
+    acting = null
+    store(SKEY, s)
+    store(CKEY, null)
+  }
+  changed()
+}
+
+/** Works on a character with a session of it (createControlledSession), or (`null`) on the signed-in account again. */
+export function setActing(s: Session | null) {
+  if (s && !owner) return
+  acting = s && s.did !== owner?.did ? s : null
+  store(CKEY, acting)
+  changed()
 }
 
 export function subscribeSession(l: () => void) {
@@ -113,49 +153,81 @@ export function subscribeSession(l: () => void) {
   }
 }
 
-let refreshing: Promise<void> | null = null
+const refreshing = new Map<string, Promise<void>>()
 
-function refresh(): Promise<void> {
-  const s = session
+/** Refreshes the active session (or the signed-in one, `asOwner`). A character's that fails goes back to the signed-in account. */
+function refresh(asOwner = false): Promise<void> {
+  const s = asOwner ? owner : getSession()
   if (!s) return Promise.reject(new XrpcError(401, 'AuthenticationRequired', 'Signed out'))
-  refreshing ??= (async () => {
-    try {
-      const out = await call('com.atproto.server.refreshSession', { method: 'POST', auth: `Bearer ${s.refreshJwt}` })
-      setSession({ ...s, ...out })
-    } catch (e) {
-      setSession(null)
-      throw e
-    } finally {
-      refreshing = null
-    }
-  })()
-  return refreshing
+  const isOwner = s === owner
+  const key = s.refreshJwt
+  let p = refreshing.get(key)
+  if (!p) {
+    p = (async () => {
+      try {
+        const out = await call('com.atproto.server.refreshSession', { method: 'POST', auth: `Bearer ${s.refreshJwt}` })
+        if (isOwner) {
+          owner = { ...s, ...out }
+          store(SKEY, owner)
+        } else if (acting === s) {
+          acting = { ...s, ...out }
+          store(CKEY, acting)
+        }
+        changed()
+      } catch (e) {
+        if (isOwner) {
+          owner = null
+          acting = null
+          store(SKEY, null)
+          store(CKEY, null)
+          changed()
+        } else if (acting === s) setActing(null)
+        throw e
+      } finally {
+        refreshing.delete(key)
+      }
+    })()
+    refreshing.set(key, p)
+  }
+  return p
 }
 
 const expired = (e: unknown) => e instanceof XrpcError && e.error === 'ExpiredToken'
 
-/** An authenticated call as the signed-in account; refreshes once on expiry. */
+/** An authenticated call as the active account (a character being worked on, else the signed-in one); refreshes once on expiry. */
 export async function acall<T = any>(nsid: string, o: CallOpts = {}): Promise<T> {
-  const s = session
+  const s = getSession()
   if (!s) throw new XrpcError(401, 'AuthenticationRequired', 'Sign in first')
   try {
     return await call<T>(nsid, { ...o, auth: `Bearer ${s.accessJwt}` })
   } catch (e) {
     if (!expired(e)) throw e
     await refresh()
-    return call<T>(nsid, { ...o, auth: `Bearer ${session!.accessJwt}` })
+    return call<T>(nsid, { ...o, auth: `Bearer ${getSession()!.accessJwt}` })
   }
 }
 
-/** Uploads bytes as the signed-in account (com.atproto.repo.uploadBlob); refreshes once on expiry. */
+/** An authenticated call as the signed-in account, whichever account is active (its characters, switching to one). */
+export async function ocall<T = any>(nsid: string, o: CallOpts = {}): Promise<T> {
+  if (!owner) throw new XrpcError(401, 'AuthenticationRequired', 'Sign in first')
+  try {
+    return await call<T>(nsid, { ...o, auth: `Bearer ${owner.accessJwt}` })
+  } catch (e) {
+    if (!expired(e)) throw e
+    await refresh(true)
+    return call<T>(nsid, { ...o, auth: `Bearer ${owner!.accessJwt}` })
+  }
+}
+
+/** Uploads bytes as the active account (com.atproto.repo.uploadBlob); refreshes once on expiry. */
 export async function auploadBlob(data: Blob): Promise<{ blob: unknown }> {
   const send = () =>
     fetch('/xrpc/com.atproto.repo.uploadBlob', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${session!.accessJwt}`, 'Content-Type': data.type || 'application/octet-stream' },
+      headers: { Authorization: `Bearer ${getSession()!.accessJwt}`, 'Content-Type': data.type || 'application/octet-stream' },
       body: data,
     }).then(parse)
-  if (!session) throw new XrpcError(401, 'AuthenticationRequired', 'Sign in first')
+  if (!getSession()) throw new XrpcError(401, 'AuthenticationRequired', 'Sign in first')
   try {
     return await send()
   } catch (e) {
@@ -203,8 +275,20 @@ export function sessionCaller(start: { accessJwt: string; refreshJwt: string }):
 }
 
 export async function signOut() {
-  const s = session
-  setSession(null)
+  const s = owner
+  const c = acting
+  owner = null
+  acting = null
+  store(SKEY, null)
+  store(CKEY, null)
+  changed()
+  if (c) {
+    try {
+      await call('com.atproto.server.deleteSession', { method: 'POST', auth: `Bearer ${c.refreshJwt}` })
+    } catch {
+      /* already gone */
+    }
+  }
   if (s) {
     try {
       await call('com.atproto.server.deleteSession', { method: 'POST', auth: `Bearer ${s.refreshJwt}` })

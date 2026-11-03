@@ -1,6 +1,6 @@
 import { CopyText, ErrorNotice, JsonView, Loading, PageHead, Panel, Status } from '../../components/ui'
 import { fmtNum, fmtTime } from '../../lib/format'
-import { useLoad, useSession } from '../../lib/hooks'
+import { useActingAsCharacter, useLoad, useSession } from '../../lib/hooks'
 import { Link } from '../../lib/router'
 import { acall, getSession, setSession } from '../../lib/xrpc'
 
@@ -37,6 +37,7 @@ export function accountStatus(info: { active: boolean; status?: string; deletion
 
 export function Overview() {
   const s = useSession()!
+  const asCharacter = useActingAsCharacter()
   const info = useLoad(loadSession, [])
   const st = useLoad(() => acall('com.atproto.server.checkAccountStatus'), [])
   const totp = useLoad(() => acall('vlpds.server.getTotpStatus'), [])
@@ -66,41 +67,45 @@ export function Overview() {
               <dd>
                 <CopyText text={d.did} />
               </dd>
-              <dt>Email</dt>
-              <dd>
-                {d.email ? (
-                  <span className="row">
-                    <span className="break">{d.email}</span>
-                    {d.emailConfirmed ? <Status kind="ok">Confirmed</Status> : <Status kind="warn">Not confirmed</Status>}
-                    {!d.emailConfirmed && (
-                      <Link to="/account/identity" className="small">
-                        Confirm
-                      </Link>
+              {!asCharacter && (
+                <>
+                  <dt>Email</dt>
+                  <dd>
+                    {d.email ? (
+                      <span className="row">
+                        <span className="break">{d.email}</span>
+                        {d.emailConfirmed ? <Status kind="ok">Confirmed</Status> : <Status kind="warn">Not confirmed</Status>}
+                        {!d.emailConfirmed && (
+                          <Link to="/account/identity" className="small">
+                            Confirm
+                          </Link>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="muted">None on file</span>
                     )}
-                  </span>
-                ) : (
-                  <span className="muted">None on file</span>
-                )}
-              </dd>
-              <dt>Account</dt>
-              <dd>{accountStatus(d)}</dd>
-              <dt>Two-factor</dt>
-              <dd>
-                {totp.data ? (
-                  totp.data.enabled ? (
-                    <Status kind="ok">Authenticator app on</Status>
-                  ) : (
-                    <span className="row">
-                      <Status kind="idle">Off</Status>
-                      <Link to="/account/security" className="small">
-                        Set up
-                      </Link>
-                    </span>
-                  )
-                ) : (
-                  '…'
-                )}
-              </dd>
+                  </dd>
+                  <dt>Account</dt>
+                  <dd>{accountStatus(d)}</dd>
+                  <dt>Two-factor</dt>
+                  <dd>
+                    {totp.data ? (
+                      totp.data.enabled ? (
+                        <Status kind="ok">Authenticator app on</Status>
+                      ) : (
+                        <span className="row">
+                          <Status kind="idle">Off</Status>
+                          <Link to="/account/security" className="small">
+                            Set up
+                          </Link>
+                        </span>
+                      )
+                    ) : (
+                      '…'
+                    )}
+                  </dd>
+                </>
+              )}
               {pds && (
                 <>
                   <dt>Hosted at</dt>

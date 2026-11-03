@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type JSX } from 'react'
 import { BrandFooter, ErrorNotice, Field, Loading, Notice, Spinner, Topbar } from '../../components/ui'
-import { useLoad, useSession } from '../../lib/hooks'
+import { useAction, useActingAsCharacter, useLoad, useOwnerSession, useSession } from '../../lib/hooks'
 import { Link, match, navigate, syncRoute, useSearch } from '../../lib/router'
 import { acall, call, setSession, signOut, XrpcError, errText } from '../../lib/xrpc'
 import { serverRunsSpaces } from '../../lib/backup'
@@ -10,7 +10,7 @@ import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { Overview } from './Overview'
 import { Profile } from './Profile'
-import { CharacterProfile, Characters, serverRunsCharacters } from './Characters'
+import { Characters, listCharacters, serverRunsCharacters, switchTo } from './Characters'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -22,7 +22,7 @@ import { SignUp } from './SignUp'
 const NAV = [
   { to: '/account', label: 'Overview' },
   { to: '/account/profile', label: 'Profile' },
-  { to: '/account/characters', label: 'Characters', characters: true },
+  { to: '/account/characters', label: 'Characters', characters: true, owner: true },
   { to: '/account/identity', label: 'Handle and email' },
   { to: '/account/security', label: 'Security' },
   { to: '/account/repo', label: 'Repository' },
@@ -58,12 +58,12 @@ function SignedIn({ p }: { p: string }) {
   const s = useSession()!
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
   const characters = useLoad(serverRunsCharacters, []).data
+  const asCharacter = useActingAsCharacter()
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
   else if (p === '/account/profile') page = <Profile />
-  else if (p === '/account/characters') page = <Characters />
-  else if ((m = match('/account/characters/:did', p))) page = <CharacterProfile did={m.did} />
+  else if (p === '/account/characters') page = asCharacter ? <Notice kind="warn">Characters have no characters of their own.</Notice> : <Characters />
   else if (p === '/account/identity') page = <Identity />
   else if (p === '/account/security') page = <Security />
   else if (p === '/account/repo') page = <Collections />
@@ -90,13 +90,13 @@ function SignedIn({ p }: { p: string }) {
       <div className="app">
         <aside className="sidenav">
           <div className="who">
-            <strong>@{s.handle}</strong>
+            {characters ? <AccountSwitcher path={p} /> : <strong>@{s.handle}</strong>}
             <span className="mono">{s.did}</span>
           </div>
           <nav aria-label="Account">
-            {NAV.filter((n) => (!n.spaces || spaces) && (!n.characters || characters)).map((n) => (
+            {NAV.filter((n) => (!n.spaces || spaces) && (!n.characters || characters) && (!n.owner || !asCharacter)).map((n) => (
               <Link key={n.to} to={n.to} aria-current={current(n.to) ? 'page' : undefined}>
-                {n.label}
+                {asCharacter && n.to === '/account/identity' ? 'Handle' : n.label}
               </Link>
             ))}
             <Link to="/account/danger" className="danger-link" aria-current={current('/account/danger') ? 'page' : undefined}>
@@ -104,11 +104,50 @@ function SignedIn({ p }: { p: string }) {
             </Link>
           </nav>
         </aside>
-        <main className="content" id="main">
+        {/* a switch remounts the pages, so everything loads again as the new account */}
+        <main className="content" id="main" key={s.did}>
           {page}
           <BrandFooter />
         </main>
       </div>
+    </>
+  )
+}
+
+/**
+ * Top left: which account the pages act as, the signed-in one or one of its characters. Only
+ * the signed-in account sees its characters, and only after it signed in.
+ */
+function AccountSwitcher({ path }: { path: string }) {
+  const s = useSession()!
+  const o = useOwnerSession()!
+  const list = useLoad(listCharacters, [o.did])
+  const chars = list.data?.accounts ?? []
+  const sw = useAction(async (did: string) => {
+    await disconnect()
+    await switchTo(did)
+    // a character has no Characters page
+    if (did !== o.did && path.startsWith('/account/characters')) navigate('/account')
+  })
+  if (!list.data || chars.length === 0) return <strong>@{s.handle}</strong>
+  return (
+    <>
+      <label className="small muted" htmlFor="account-switcher">
+        Acting as
+      </label>
+      <select id="account-switcher" className="account-switcher" value={s.did} disabled={sw.busy} onChange={(e) => sw.run(e.target.value)}>
+        <optgroup label="You">
+          <option value={o.did}>@{o.handle}</option>
+        </optgroup>
+        <optgroup label="Your characters">
+          {chars.map((c) => (
+            <option key={c.did} value={c.did}>
+              @{c.handle}
+            </option>
+          ))}
+        </optgroup>
+      </select>
+      <ErrorNotice error={sw.error || list.error} />
     </>
   )
 }

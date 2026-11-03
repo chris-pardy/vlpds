@@ -1020,6 +1020,14 @@ dialog.modal h2 {
   overflow-wrap: anywhere;
   font-size: 15px;
 }
+.sidenav .who label {
+  display: block;
+  margin-bottom: 4px;
+}
+.sidenav .who .account-switcher {
+  width: 100%;
+  font-weight: 650;
+}
 .sidenav .who .mono {
   display: block;
   margin-top: 2px;

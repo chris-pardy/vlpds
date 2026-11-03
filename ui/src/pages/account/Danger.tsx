@@ -1,12 +1,13 @@
 import { useState } from 'react'
 import { Confirm, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
-import { useAction, useLoad, useSession } from '../../lib/hooks'
+import { useAction, useActingAsCharacter, useLoad, useSession } from '../../lib/hooks'
 import { navigate } from '../../lib/router'
 import { acall, call, setSession } from '../../lib/xrpc'
 import { accountStatus, loadSession } from './Overview'
 
 export function Danger() {
   const s = useSession()!
+  const asCharacter = useActingAsCharacter()
   const info = useLoad(loadSession, [])
   const [confirmDeactivate, setConfirmDeactivate] = useState(false)
   const deactivate = useAction(async () => {
@@ -68,6 +69,11 @@ export function Danger() {
             )}
           </Panel>
 
+          {asCharacter ? (
+            <Panel title="Delete character" danger>
+              <Notice kind="warn">Deleting a character isn't available yet. Deactivate it above to take it offline.</Notice>
+            </Panel>
+          ) : (
           <Panel title="Delete account" danger desc="Permanently removes your repository, media and identity from this server. This can't be undone.">
             <ErrorNotice error={request.error || del.error} />
             {!requested ? (
@@ -98,6 +104,7 @@ export function Danger() {
               </form>
             )}
           </Panel>
+          )}
         </>
       )}
       <Confirm

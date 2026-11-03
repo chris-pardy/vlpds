@@ -1,17 +1,22 @@
 import { useState } from 'react'
 import { ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner, Status } from '../../components/ui'
-import { useAction, useLoad } from '../../lib/hooks'
+import { useAction, useActingAsCharacter, useLoad } from '../../lib/hooks'
 import { acall, call } from '../../lib/xrpc'
 import { HandleChange } from './HandleChange'
 import { loadSession } from './Overview'
 
 export function Identity() {
+  const asCharacter = useActingAsCharacter()
   const info = useLoad(loadSession, [])
   const desc = useLoad(() => call('com.atproto.server.describeServer'), [])
   const d = info.data
   return (
     <>
-      <PageHead title="Handle and email" desc="Your handle is how people find you; your email is used for sign-in recovery." />
+      {asCharacter ? (
+        <PageHead title="Handle" desc="How people find this character. It has no email: its mail goes to you." />
+      ) : (
+        <PageHead title="Handle and email" desc="Your handle is how people find you; your email is used for sign-in recovery." />
+      )}
       <ErrorNotice error={info.error} />
       {!d ? (
         <Loading />
@@ -24,7 +29,7 @@ export function Identity() {
           ) : (
             <Loading />
           )}
-          <EmailPanel email={d.email} confirmed={!!d.emailConfirmed} onDone={info.reload} />
+          {!asCharacter && <EmailPanel email={d.email} confirmed={!!d.emailConfirmed} onDone={info.reload} />}
         </>
       )}
     </>
