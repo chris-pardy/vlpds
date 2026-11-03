@@ -86,6 +86,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize/sign-in", post(authorize_sign_in))
         .route("/oauth/authorize/sign-up", post(authorize_sign_up))
         .route("/oauth/authorize/select", post(authorize_select))
+        .route("/oauth/authorize/act-as", post(authorize_act_as))
         .route("/oauth/authorize/consent", post(authorize_consent))
         .route("/oauth/account", get(account_page))
         .route("/oauth/account/sign-in", post(account_sign_in))
@@ -128,7 +129,10 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
         }
         // sign-up mints the DID on the node that runs it; the request row's
         // owner, like the steps after it
-        "/oauth/authorize/select" | "/oauth/authorize/consent" | "/oauth/authorize/sign-up" => {
+        "/oauth/authorize/select"
+        | "/oauth/authorize/act-as"
+        | "/oauth/authorize/consent"
+        | "/oauth/authorize/sign-up" => {
             request(params().get("request_uri"))
         }
         // sign-in: the account's owner (its rate limits, 2FA lockout and
@@ -428,6 +432,8 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
         auth_epoch: String::new(),
         auth_cred: None,
         space_collections: None,
+        controller: None,
+        controller_epoch: String::new(),
     };
     store::put_request(app, &id, Some(&req)).await?;
     Ok(json!({"request_uri": store::request_uri(&id), "expires_in": PAR_EXPIRES_IN - 1}))
@@ -964,6 +970,7 @@ fn login_page(app: &App, flow: &Flow, identifier: &str, error: Option<&str>, sta
             passkey: pk.as_ref().map(|(c, r)| ui::PasskeyUi { challenge: c, rp_id: r, allow: "[]" }),
             providers: &provider_links(app, &format!("request_uri={}", ou::encode_uri_component(&flow.uri))),
             step_up: None,
+            owner_hint: app.config.controlled_accounts,
         },
         "",
     );
@@ -980,6 +987,111 @@ fn passwordless_ui(app: &App, binding: &str) -> Option<(String, String)> {
     let ch =
         crate::webauthn::mint_challenge(&super::passkeys::challenge_key(app), "signin", binding, now_secs() as u64);
     Some((ou::b64u(ch), rp.id))
+}
+
+// --- characters (--controlled-accounts) ---
+
+/// (did, handle) of `owner`'s active characters here; none with the flag off.
+async fn characters_of(app: &App, owner: &str) -> Vec<(String, String)> {
+    if !app.config.controlled_accounts {
+        return Vec::new();
+    }
+    let mut out: Vec<(String, String)> = super::controlled::controlled_by(app, owner)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| a.status.is_none() && !super::server::is_takendown_account(a))
+        .map(|a| (a.did, a.handle))
+        .collect();
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+/// The request's login_hint as a DID, if it names an account.
+async fn hint_did(app: &App, flow: &Flow) -> Option<String> {
+    let h = flow.req.params.login_hint.as_deref().filter(|h| !h.is_empty())?;
+    if h.starts_with("did:") {
+        return Some(h.to_string());
+    }
+    resolve_identifier(app, h).await
+}
+
+/// The request continues as `did`, for `controller` when it is one of the
+/// signed-in controller's characters, else as the signed-in account itself.
+#[allow(clippy::result_large_err)]
+async fn set_acting(app: &App, flow: &mut Flow, controller: Option<String>) -> Result<(), Response> {
+    if flow.req.controller != controller {
+        flow.req.controller = controller;
+        if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
+            return Err(server_error_page(app, "Authorization failed", &e.description));
+        }
+    }
+    Ok(())
+}
+
+/// After `did` signed in (or was picked) on this device: which account the
+/// app gets. Without characters, `did` itself. With some: the login_hint
+/// decides when it names `did` or one of its characters (straight to
+/// consent); otherwise the signed-in account picks. Nothing here runs
+/// before the account proved who it is, so a character looks like any
+/// account until then.
+async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
+    let chars = characters_of(app, did).await;
+    if chars.is_empty() {
+        return match set_acting(app, &mut flow, None).await {
+            Ok(()) => consent_step(app, flow, did).await,
+            Err(r) => r,
+        };
+    }
+    let hint = hint_did(app, &flow).await;
+    if let Some(c) = hint.as_ref().filter(|h| chars.iter().any(|(d, _)| d == *h)) {
+        let c = c.clone();
+        return match set_acting(app, &mut flow, Some(did.to_string())).await {
+            Ok(()) => consent_step(app, flow, &c).await,
+            Err(r) => r,
+        };
+    }
+    if hint.as_deref() == Some(did) {
+        return match set_acting(app, &mut flow, None).await {
+            Ok(()) => consent_step(app, flow, did).await,
+            Err(r) => r,
+        };
+    }
+    // the chooser posts which one; the request remembers who chose
+    if let Err(r) = set_acting(app, &mut flow, Some(did.to_string())).await {
+        return r;
+    }
+    let handle = match account_any(app, did).await {
+        Ok(a) => a.handle,
+        Err(_) => return login_page(app, &flow, "", Some("Account not found"), StatusCode::OK),
+    };
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    flow.page(app, ui::character_chooser(&app.config.brand, &flow.ctx(&csrf, &name), (did, &handle), &chars))
+}
+
+/// The character chooser's choice: the signed-in account itself, or one of
+/// its characters.
+async fn authorize_act_as(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
+    let (mut flow, f) = match form_flow(&app, &headers, &body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let did = f.get("did").cloned().unwrap_or_default();
+    let accounts = device_accounts(&app, &flow.device).await;
+    let Some(owner) = flow.req.controller.clone().filter(|o| accounts.iter().any(|(d, _)| d == o)) else {
+        return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+    };
+    if did == owner {
+        return match set_acting(&app, &mut flow, None).await {
+            Ok(()) => consent_step(&app, flow, &did).await,
+            Err(r) => r,
+        };
+    }
+    if !characters_of(&app, &owner).await.iter().any(|(d, _)| *d == did) {
+        return signed_in_step(&app, flow, &owner).await;
+    }
+    consent_step(&app, flow, &did).await
 }
 
 /// Approves directly when the user already granted these scopes to this
@@ -1018,7 +1130,11 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
     });
     let csrf = flow.csrf(app);
     let name = server_name(app);
-    let body = ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, &rows);
+    let owner = match &flow.req.controller {
+        Some(c) => account_any(app, c).await.ok().map(|a| a.handle),
+        None => None,
+    };
+    let body = ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, owner.as_deref(), &rows);
     flow.page(app, body)
 }
 
@@ -1087,12 +1203,35 @@ async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
         let _ = store::put_request(app, &flow.id, None).await;
         return redirect_error(app, &flow.req.params, "access_denied", &format!("Account unavailable: {}", e.message));
     }
+    // a character's code: its controller signed in on this device
+    let controller = flow.req.controller.clone();
+    let signed_in = controller.as_deref().unwrap_or(did);
+    if let Some(c) = &controller {
+        if !super::controlled::still_controls(app, did, c).await.unwrap_or(false) {
+            return login_page(app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+        }
+    }
     // the code's session is created only while this login's credential
     // epoch is current (code_grant)
     let Some((epoch, auth_cred)) =
-        flow.device.accounts.iter().find(|a| a.did == did).map(|a| (a.auth_epoch.clone(), a.auth_cred.clone()))
+        flow.device.accounts.iter().find(|a| a.did == signed_in).map(|a| (a.auth_epoch.clone(), a.auth_cred.clone()))
     else {
         return login_page(app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+    };
+    let epoch = match &controller {
+        // the controller's epoch is checked at the exchange and every
+        // refresh; the session row is guarded by the character's own
+        Some(_) => match crate::xrpc::auth_epoch(app, did).await {
+            Ok(own) => {
+                flow.req.controller_epoch = epoch;
+                own
+            }
+            Err(e) => return server_error_page(app, "Authorization failed", &e.message),
+        },
+        None => {
+            flow.req.controller_epoch = String::new();
+            epoch
+        }
     };
     let code = store::new_code(&flow.id);
     flow.req.auth_epoch = epoch;
@@ -1129,7 +1268,7 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
     if !q.contains_key("client_id") {
         return error_page(&app, StatusCode::BAD_REQUEST, "Authorization failed", "Missing client_id");
     }
-    let flow = match load_flow(
+    let mut flow = match load_flow(
         &app,
         &headers,
         q.get("request_uri").map(String::as_str),
@@ -1144,6 +1283,27 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
     let params = flow.req.params.clone();
     let hint = params.login_hint.clone().unwrap_or_default();
     let hinted = accounts.iter().find(|(d, h)| !hint.is_empty() && (hint == *d || hint == *h)).cloned();
+    // a hint naming a character of an account signed in on this device:
+    // (character, controller). Only that browser learns it is a character.
+    let hinted_character = match (&hinted, hint.is_empty() || !app.config.controlled_accounts) {
+        (None, false) => {
+            let hd = match hint.starts_with("did:") {
+                true => Some(hint.clone()),
+                false => resolve_identifier(&app, &hint).await,
+            };
+            let mut found = None;
+            if let Some(hd) = hd {
+                for (owner, _) in &accounts {
+                    if characters_of(&app, owner).await.iter().any(|(d, _)| *d == hd) {
+                        found = Some((hd.clone(), owner.clone()));
+                        break;
+                    }
+                }
+            }
+            found
+        }
+        _ => None,
+    };
     // the sign-in <-> sign-up links between the two pages
     match q.get("screen").map(String::as_str) {
         Some("sign-up") => return signup_page(&app, &flow, &SignupValues::default(), None, StatusCode::OK),
@@ -1151,6 +1311,15 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         _ => {}
     }
     match params.prompt.as_deref() {
+        Some("none") if hinted_character.is_some() => {
+            let (c, owner) = hinted_character.unwrap();
+            flow.req.controller = Some(owner);
+            match consent_required(&app, &flow, &c).await {
+                Ok(false) => approve_without_consent(&app, flow, &c).await,
+                Ok(true) => redirect_error(&app, &params, "consent_required", "Consent is required"),
+                Err(e) => redirect_error(&app, &params, "server_error", &e.description),
+            }
+        }
         Some("none") => {
             let chosen = match (&hinted, accounts.len()) {
                 (Some(a), _) => a.clone(),
@@ -1162,6 +1331,7 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
                     return redirect_error(&app, &params, "account_selection_required", "Account selection is required")
                 }
             };
+            flow.req.controller = None;
             match consent_required(&app, &flow, &chosen.0).await {
                 Ok(false) => approve_without_consent(&app, flow, &chosen.0).await,
                 Ok(true) => redirect_error(&app, &params, "consent_required", "Consent is required"),
@@ -1174,7 +1344,12 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         Some("select_account") if !accounts.is_empty() => chooser_page(&app, &flow, &accounts),
         _ => {
             if let Some((did, _)) = hinted {
-                consent_step(&app, flow, &did).await
+                signed_in_step(&app, flow, &did).await
+            } else if let Some((c, owner)) = hinted_character {
+                match set_acting(&app, &mut flow, Some(owner)).await {
+                    Ok(()) => consent_step(&app, flow, &c).await,
+                    Err(r) => r,
+                }
             } else if !hint.is_empty() || accounts.is_empty() {
                 login_page(&app, &flow, &hint, None, StatusCode::OK)
             } else {
@@ -1731,6 +1906,7 @@ fn code_page(app: &App, flow: &Flow, p: &Pending, error: Option<LoginError>) -> 
             passkey: None,
             providers: &[],
             step_up: None,
+            owner_hint: false,
         },
         "",
     );
@@ -1773,7 +1949,7 @@ async fn authorize_sign_in(
         flow_key: &flow_key,
     };
     match sign_in(&app, &mut flow.device, &f, &req).await {
-        Ok(SignIn::Ok(did)) => consent_step(&app, flow, &did).await,
+        Ok(SignIn::Ok(did)) => signed_in_step(&app, flow, &did).await,
         Ok(SignIn::NeedFactor(p)) => code_page(&app, &flow, &p, None),
         Ok(SignIn::NeedFactorErr(p, e)) => code_page(&app, &flow, &p, Some(e)),
         Ok(SignIn::Failed(ident, e)) => login_page(&app, &flow, &ident, Some(e.message()), e.status()),
@@ -1895,7 +2071,7 @@ async fn authorize_select(State(app): AppState, headers: HeaderMap, body: AxByte
     }
     let accounts = device_accounts(&app, &flow.device).await;
     match accounts.iter().find(|(d, _)| *d == did) {
-        Some(_) if flow.req.params.prompt.as_deref() != Some("login") => consent_step(&app, flow, &did).await,
+        Some(_) if flow.req.params.prompt.as_deref() != Some("login") => signed_in_step(&app, flow, &did).await,
         Some((_, handle)) => {
             let h = handle.clone();
             login_page(&app, &flow, &h, None, StatusCode::OK)
@@ -1916,7 +2092,14 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
     }
     let did = f.get("did").cloned().unwrap_or_default();
     let accounts = device_accounts(&app, &flow.device).await;
-    if !accounts.iter().any(|(d, _)| *d == did) {
+    let allowed = match &flow.req.controller {
+        // one of the signed-in controller's characters
+        Some(c) => {
+            accounts.iter().any(|(d, _)| d == c) && characters_of(&app, c).await.iter().any(|(d, _)| *d == did)
+        }
+        None => accounts.iter().any(|(d, _)| *d == did),
+    };
+    if !allowed {
         return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
     }
     let mut flow = flow;
@@ -2049,7 +2232,14 @@ async fn code_grant(
         return Err(OAuthError::invalid_dpop_proof("DPoP proof does not match the expected JKT"));
     }
     ensure_active_any(app, &did).await.map_err(|e| OAuthError::invalid_grant(&e.message))?;
-    if !super::passkeys::credentials_live(app, &did, req.auth_cred.as_deref()).await? {
+    // a character's code: the passkey and login were its controller's
+    let signed_in = req.controller.clone().unwrap_or_else(|| did.clone());
+    if let Some(c) = &req.controller {
+        if !controller_holds(app, &did, c, &req.controller_epoch).await? {
+            return Err(fail("The account that approved this code no longer controls it"));
+        }
+    }
+    if !super::passkeys::credentials_live(app, &signed_in, req.auth_cred.as_deref()).await? {
         return Err(fail("The passkey or sign-in identity that approved this code was removed"));
     }
     let token_scope = lexicon::build_token_scope_cached(app, &params.scope, &did, req.space_collections.as_ref())
@@ -2076,6 +2266,8 @@ async fn code_grant(
         space_collections: req.space_collections.clone(),
         created_ip: ip.clone(),
         ip,
+        controller: req.controller.clone(),
+        controller_epoch: req.controller_epoch.clone(),
     };
     req.consumed = Some((did.clone(), s.id.clone()));
     store::put_request(app, &rid, Some(&req)).await?;
@@ -2085,11 +2277,25 @@ async fn code_grant(
     let out = issue_tokens(app, client, &mut s, guard).await?;
     // a removal writes its row before it looks for sessions, so a session
     // it missed (made after its scan) sees the credential gone here
-    if !super::passkeys::credentials_live(app, &did, req.auth_cred.as_deref()).await? {
+    if !super::passkeys::credentials_live(app, &signed_in, req.auth_cred.as_deref()).await? {
         store::delete_session(app, &did, &s.id).await?;
         return Err(fail("The passkey or sign-in identity that approved this code was removed"));
     }
     Ok(out)
+}
+
+/// A character's code or session still stands for `controller`: the flag
+/// is on, it is still attached, and (`epoch`, a controller hosted here) its
+/// credential epoch is the approving login's, so a password change or
+/// sign-out-everywhere of the controller ends its characters' sessions too.
+async fn controller_holds(app: &App, did: &str, controller: &str, epoch: &str) -> Result<bool, OAuthError> {
+    if !super::controlled::still_controls(app, did, controller).await? {
+        return Ok(false);
+    }
+    if epoch.is_empty() {
+        return Ok(true);
+    }
+    Ok(crate::xrpc::auth_epoch(app, controller).await? == epoch)
 }
 
 /// A session revoked meanwhile is not brought back (`guard`).
@@ -2189,6 +2395,12 @@ async fn refresh_grant(
         return Err(OAuthError::invalid_grant("Refresh token expired"));
     }
     ensure_active_any(app, &s.did).await.map_err(|e| OAuthError::invalid_grant(&e.message))?;
+    if let Some(c) = s.controller.clone() {
+        if !controller_holds(app, &s.did, &c, &s.controller_epoch).await? {
+            store::delete_session(app, &s.did, &s.id).await?;
+            return Err(OAuthError::invalid_grant("The session was revoked"));
+        }
+    }
     s.token_scope = match lexicon::build_token_scope_cached(app, &s.scope, &s.did, s.space_collections.as_ref()).await {
         Ok(t) => t,
         Err(lexicon::TokenScopeError::Lookup(m)) => return Err(OAuthError::server_error(&m)),
@@ -2474,6 +2686,7 @@ async fn account_page(State(app): AppState, headers: HeaderMap, Query(q): Query<
                 passkey: pwless.as_ref().map(|(c, r)| ui::PasskeyUi { challenge: c, rp_id: r, allow: "[]" }),
                 providers: &if pending.is_none() { provider_links(&app, &start) } else { Vec::new() },
                 step_up: step_up.then_some(ui::StepUp { handle, hint: hint.as_ref().map(|h| h.did.as_str()) }),
+                owner_hint: false,
             },
             &csrf,
         );
@@ -2814,7 +3027,7 @@ pub(super) async fn federated_continue(
             let r = after_first_step(app, &mut flow.device, &none, &req, acct, handle, epoch, true, Some(first)).await;
             crate::metrics::login("federated", login_result(&r));
             match r {
-                Ok(SignIn::Ok(did)) => consent_step(app, flow, &did).await,
+                Ok(SignIn::Ok(did)) => signed_in_step(app, flow, &did).await,
                 Ok(SignIn::NeedFactor(p)) => code_page(app, &flow, &p, None),
                 Ok(SignIn::NeedFactorErr(p, e)) => code_page(app, &flow, &p, Some(e)),
                 Ok(SignIn::Failed(ident, e)) => login_page(app, &flow, &ident, Some(e.message()), e.status()),
