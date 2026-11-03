@@ -152,6 +152,9 @@ async fn limit(app: &App, controller: &str) -> XResult<(u32, Option<u32>)> {
 enum Caller {
     Local(Credentials),
     Remote(String),
+    /// An owner elsewhere that signed in at its own server for the account
+    /// page (xrpc::owner_signin): its characters, with full sessions of them.
+    RemoteOwner(String),
 }
 
 /// A Bearer token with `lxm` is a service JWT for the method; anything else
@@ -167,6 +170,9 @@ impl FromRequestParts<Arc<App>> for ControllerAuth {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
+        if let Some(did) = bearer.and_then(|t| super::owner_signin::verify_owner_token(app, t)) {
+            return Ok(ControllerAuth(Caller::RemoteOwner(did)));
+        }
         if let Some(tok) = bearer.filter(|t| super::authn::has_lxm(t)) {
             let nsid = parts.uri.path().strip_prefix("/xrpc/").unwrap_or("").to_string();
             let sa = super::authn::verify_service_jwt(app, tok, Some(&nsid)).await?;
@@ -254,7 +260,7 @@ async fn create_controlled_account(
             local_controller(&app, &did).await?;
             did
         }
-        Caller::Remote(did) => did.clone(),
+        Caller::Remote(did) | Caller::RemoteOwner(did) => did.clone(),
     };
     let genesis = genesis_profile(&inp)?;
     // one creation per controller at a time on this node, so the count holds
@@ -263,7 +269,7 @@ async fn create_controlled_account(
     let (max, o) = limit(&app, &controller).await?;
     // a controller elsewhere creates accounts here only once the operator
     // has given it a limit
-    if matches!(caller, Caller::Remote(_)) && o.is_none() {
+    if matches!(caller, Caller::Remote(_) | Caller::RemoteOwner(_)) && o.is_none() {
         return Err(XrpcError::bad(
             "ControlledAccountLimit",
             "controllers on other servers need a limit from this server's operator to create accounts here",
@@ -306,7 +312,7 @@ async fn list_controlled_accounts(State(app): AppState, ControllerAuth(caller): 
     enabled(&app)?;
     let controller = match &caller {
         Caller::Local(creds) => super::server::standard_no_oauth(creds)?,
-        Caller::Remote(did) => did.clone(),
+        Caller::Remote(did) | Caller::RemoteOwner(did) => did.clone(),
     };
     let mut accounts = controlled_by(&app, &controller).await?;
     accounts.sort_by(|a, b| a.handle.cmp(&b.handle));
@@ -342,6 +348,8 @@ async fn create_controlled_session(
             local_controller(&app, &did).await?;
             (did, None)
         }
+        // it signed in at its own server just now: as an owner here does
+        Caller::RemoteOwner(did) => (did.clone(), None),
         Caller::Remote(did) => {
             let scopes = super::server::app_password_scopes(inp.scopes.as_deref())?;
             let ap = super::server::AppPassRef { name: "controller".into(), privileged: false, scopes };

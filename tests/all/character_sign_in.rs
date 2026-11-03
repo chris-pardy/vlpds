@@ -364,3 +364,70 @@ async fn an_owner_on_another_server_signs_in_there() {
     let (st, _, _) = allow(&here, &mut b, &ru, &html, &owner.did).await;
     assert_eq!(st, 401);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_on_another_server_uses_the_account_page() {
+    let (here, there) = two_servers().await;
+    let owner = create_account(&there, "remote").await;
+    let gob = create_account(&here, "gob").await;
+    let (st, j) = admin(
+        &here,
+        "vlpds.admin.setAccountControllers",
+        json!({"did": gob.did, "controllers": [owner.did], "removePassword": true}),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+
+    // the account page's "Continue at …"
+    let mut b = Browser::default();
+    let (st, h, body) = b.get(&here, &format!("{}/oauth/owner/start?identifier={}", here.base, enc(&owner.did))).await;
+    assert_eq!(st, 303, "{body}");
+    let to = h.get("location").unwrap().to_str().unwrap().to_string();
+    let mut b2 = Browser::default();
+    let (_, _, html) = b2.get(&there, &to).await;
+    let ru2 = hidden_field(&html, "request_uri").unwrap();
+    let (_, _, html) = b2.sign_in(&there, &ru2, &csrf_of(&html), &owner.handle, PASSWORD).await;
+    let (st, h, _) = b2
+        .post(
+            &there,
+            "/oauth/authorize/consent",
+            &[("request_uri", &ru2), ("csrf", &csrf_of(&html)), ("did", &owner.did), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(st, 303);
+    let back = h.get("location").unwrap().to_str().unwrap().to_string();
+    let (st, h, body) = b.get(&here, &back).await;
+    assert_eq!(st, 303, "{body}");
+    assert_eq!(h.get("location").unwrap(), "/account?signin=owner");
+
+    // the page picks it up, once
+    let pick = || {
+        let mut rb = here.http.post(format!("{}/xrpc/vlpds.account.createOwnerSession", here.base));
+        rb = rb.header("sec-fetch-site", "same-origin").header("cookie", b.cookie.clone().unwrap());
+        rb.send()
+    };
+    let r = pick().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let s: J = r.json().await.unwrap();
+    assert_eq!(s["did"], json!(owner.did));
+    assert_eq!(s["remoteOwner"], json!(true));
+    let tok = s["accessJwt"].as_str().unwrap().to_string();
+    assert_eq!(pick().await.unwrap().status(), 401);
+
+    // it lists its characters and opens a full session of one
+    let (st, j) = here.bearer(&tok, "vlpds.account.listControlledAccounts", false, None).await;
+    assert_eq!(st, 200, "{j}");
+    assert_eq!(j["accounts"][0]["did"], json!(gob.did));
+    let (st, j) =
+        here.bearer(&tok, "vlpds.account.createControlledSession", true, Some(json!({"account": gob.did}))).await;
+    assert_eq!(st, 200, "{j}");
+    let g = j["accessJwt"].as_str().unwrap().to_string();
+    let (st, j) = here.bearer(&g, "com.atproto.server.createAppPassword", true, Some(json!({"name": "game"}))).await;
+    assert_eq!(st, 200, "{j}");
+    // nothing else takes the owner token
+    let (st, _) = here.bearer(&tok, "com.atproto.server.getSession", false, None).await;
+    assert!(st == 400 || st == 401, "{st}");
+    let (st, _) =
+        here.bearer(&tok, "vlpds.account.createControlledAccount", true, Some(json!({"handle": "x.vlpds.test"}))).await;
+    assert_ne!(st, 200);
+}

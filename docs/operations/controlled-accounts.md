@@ -160,6 +160,13 @@ characters through **its own server**, with this one as an ordinary atproto OAut
 4. Then as for an owner here, except that it has no account here: the chooser lists only its
    characters (none: "@owner has no accounts on this server"), and it can't consent as itself.
 
+The same sign-in also works without an app waiting: `/oauth/owner/start?identifier=…` comes back to
+`/account?signin=owner`, where a page can pick it up once with `vlpds.account.createOwnerSession`
+(from the same browser that started it). That gives an **owner session**: a token good for two hours
+that only `listControlledAccounts` and `createControlledSession` accept, the latter returning a full
+session of a character, as for an owner here, since the owner just signed in interactively. The
+account app has no screens for this yet.
+
 The owner's email, when its server says it's confirmed, is kept for its characters' mail as
 `p/_controls:{owner}\0contact`, refreshed at each such sign-in, and only for a DID that controls
 accounts here. It is never a character's own email.

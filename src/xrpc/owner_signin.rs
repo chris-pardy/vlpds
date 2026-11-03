@@ -43,6 +43,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/owner/client-metadata.json", get(client_metadata))
         .route("/oauth/owner/where", get(where_))
         .route("/oauth/owner/callback", get(callback))
+        .route("/oauth/owner/start", get(start_for_account))
+        .route("/xrpc/vlpds.account.createOwnerSession", post(create_owner_session))
 }
 
 fn callback_url(app: &App) -> String {
@@ -540,12 +542,7 @@ pub(super) async fn contact_email(app: &App, did: &str) -> Option<String> {
 /// `remote` None: the owner turned the sign-in down there.
 async fn back(app: &App, headers: &HeaderMap, st: &OwnerState, remote: Option<&Remote>) -> Response {
     let Some(id) = &st.request_id else {
-        // the account page (no OAuth request): not offered yet
-        return page(
-            app,
-            StatusCode::BAD_REQUEST,
-            "Signing in to the account page from another server isn't available yet.",
-        );
+        return back_to_account_page(app, headers, remote).await;
     };
     let mut flow = match super::oauth::load_flow_for(app, headers, id).await {
         Ok(f) => f,
@@ -569,4 +566,119 @@ async fn back(app: &App, headers: &HeaderMap, st: &OwnerState, remote: Option<&R
         return page(app, e.status, &e.description);
     }
     super::oauth::signed_in_step_for(app, flow, &remote.did).await
+}
+
+// --- the account page ---
+
+const HANDOFF_SECS: i64 = 120;
+/// How long the account page's owner session lasts: then it signs in again.
+const OWNER_SESSION_SECS: i64 = 2 * 3600;
+const OWNER_TOKEN_PREFIX: &str = "vlown.";
+
+#[derive(Deserialize)]
+struct StartQ {
+    identifier: String,
+}
+
+/// The account page's "Continue at <server>": the same sign-in, back to the
+/// account page instead of an OAuth request.
+async fn start_for_account(State(app): AppState, headers: HeaderMap, Query(q): Query<StartQ>) -> Response {
+    use crate::ratelimit as rl;
+    if rl::check_ip(&[&rl::GLOBAL_IP, &rl::OAUTH_SIGN_IN_IP], 1).is_err() {
+        return page(&app, StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts. Please try again later.");
+    }
+    let Some(remote) = remote_of(&app, &q.identifier).await else {
+        return super::oauth::redirect_to("/account");
+    };
+    let (device, new_cookie) = match super::oauth::device_for(&app, &headers).await {
+        Ok(d) => d,
+        Err(e) => return page(&app, e.status, &e.description),
+    };
+    start(&app, &device, new_cookie, None, remote).await
+}
+
+async fn back_to_account_page(app: &App, headers: &HeaderMap, remote: Option<&Remote>) -> Response {
+    let Some(remote) = remote else { return super::oauth::redirect_to("/account") };
+    let (mut device, _) = match super::oauth::device_for(app, headers).await {
+        Ok(d) => d,
+        Err(e) => return page(app, e.status, &e.description),
+    };
+    let now = ou::now_secs();
+    device.accounts.retain(|a| a.did != remote.did);
+    device.accounts.push(DeviceAccount {
+        did: remote.did.clone(),
+        authenticated_at: now,
+        auth_epoch: String::new(),
+        auth_cred: None,
+        app_handoff_until: now + HANDOFF_SECS,
+        remote_handle: Some(remote.handle.clone()),
+    });
+    device.last_seen_at = now;
+    if let Err(e) = store::put_device(app, &device).await {
+        return page(app, e.status, &e.description);
+    }
+    super::oauth::redirect_to("/account?signin=owner")
+}
+
+fn owner_key(app: &App) -> [u8; 32] {
+    ou::derive_secret(&app.config.jwt_secret, "owner-session")
+}
+
+fn mint_owner_token(app: &App, did: &str, handle: &str, exp: i64) -> String {
+    let payload = ou::b64u(super::server::to_json_bytes(&json!({"did": did, "handle": handle, "exp": exp})));
+    let mac = ou::hmac_sha256(&owner_key(app), &[payload.as_bytes()]);
+    format!("{OWNER_TOKEN_PREFIX}{payload}.{}", ou::b64u(mac))
+}
+
+/// The DID of a current owner session token (vlpds.account.createOwnerSession).
+pub(super) fn verify_owner_token(app: &App, tok: &str) -> Option<String> {
+    let rest = tok.strip_prefix(OWNER_TOKEN_PREFIX)?;
+    let (payload, mac) = rest.split_once('.')?;
+    let want = ou::b64u(ou::hmac_sha256(&owner_key(app), &[payload.as_bytes()]));
+    if !crate::prims::ct_eq(want.as_bytes(), mac.as_bytes()) {
+        return None;
+    }
+    let j: J = serde_json::from_slice(&ou::b64u_decode(payload)?).ok()?;
+    if j["exp"].as_i64()? < ou::now_secs() || !app.config.controlled_accounts {
+        return None;
+    }
+    j["did"].as_str().map(String::from)
+}
+
+/// The account page picks up an owner's sign-in at its own server, once:
+/// a token that lists its characters here and opens full sessions of them
+/// (vlpds.account.listControlledAccounts, createControlledSession), nothing
+/// else. It has no account here of its own.
+async fn create_owner_session(State(app): AppState, headers: HeaderMap) -> XResult<Json<J>> {
+    crate::ratelimit::check_ip(&[&crate::ratelimit::OAUTH_SIGN_IN_IP], 1)?;
+    let none = || XrpcError::auth("No sign-in to pick up on this browser");
+    if !app.config.controlled_accounts || !super::server::own_page(&headers) {
+        return Err(none());
+    }
+    let id = super::oauth::device_cookie_id(&headers).ok_or_else(none)?;
+    let oauth_err =
+        |e: crate::oauth::OAuthError| XrpcError { status: e.status, error: e.error, message: e.description };
+    let (mut d, raw) = store::get_device_raw(&app, &id).await.map_err(oauth_err)?.ok_or_else(none)?;
+    let now = ou::now_secs();
+    let Some(i) = d.accounts.iter().position(|a| a.remote_handle.is_some() && a.app_handoff_until >= now) else {
+        return Err(none());
+    };
+    let a = d.accounts[i].clone();
+    d.accounts[i].app_handoff_until = 0;
+    if !store::put_device_if(&app, &d, raw).await.map_err(oauth_err)? {
+        return Err(none());
+    }
+    let handle = a.remote_handle.clone().unwrap_or_default();
+    if super::controlled::controlled_by(&app, &a.did).await?.is_empty() {
+        let host = reqwest::Url::parse(&app.public_url).ok().and_then(|u| u.host_str().map(String::from));
+        return Err(XrpcError::bad("NoAccounts", format!("@{handle} has no accounts on {}", host.unwrap_or_default())));
+    }
+    let exp = now + OWNER_SESSION_SECS;
+    Ok(Json(json!({
+        "did": a.did,
+        "handle": handle,
+        "accessJwt": mint_owner_token(&app, &a.did, &handle, exp),
+        "refreshJwt": "",
+        "remoteOwner": true,
+    })))
 }
