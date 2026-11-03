@@ -1520,6 +1520,7 @@ pub async fn layer(
         // an owner on another server (xrpc::owner_signin): the lookup the
         // sign-in page makes as a handle is typed, and the way back
         || path == "/oauth/owner/where"
+        || path == "/oauth/owner/start"
         || path == "/oauth/owner/callback";
     let oauth_endpoint = post && OAUTH_IP_PATHS.contains(&path);
     if !oauth_form && !oauth_endpoint && (!path.starts_with("/xrpc/") || unlimited_path(path)) {

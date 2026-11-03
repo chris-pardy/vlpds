@@ -59,6 +59,29 @@ function SignedIn({ p }: { p: string }) {
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
   const characters = useLoad(serverRunsCharacters, []).data
   const asCharacter = useActingAsCharacter()
+  // an owner on another server has no account here: it works as one of its characters
+  const remoteOwner = !!useOwnerSession()?.remoteOwner
+  const [startErr, setStartErr] = useState<unknown>()
+  useEffect(() => {
+    if (!remoteOwner || asCharacter) return
+    listCharacters()
+      .then((r) => {
+        if (r.accounts[0]) return switchTo(r.accounts[0].did)
+        throw new Error('You have no characters on this server.')
+      })
+      .catch(setStartErr)
+  }, [remoteOwner, asCharacter])
+  if (remoteOwner && !asCharacter)
+    return startErr ? (
+      <main className="content" id="main">
+        <ErrorNotice error={startErr} />
+        <button type="button" className="btn" onClick={() => signOut().then(() => navigate('/account'))}>
+          Sign out
+        </button>
+      </main>
+    ) : (
+      <Loading />
+    )
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
@@ -129,16 +152,18 @@ function AccountSwitcher({ path }: { path: string }) {
     // a character has no Characters page
     if (did !== o.did && path.startsWith('/account/characters')) navigate('/account')
   })
-  if (!list.data || chars.length === 0) return <strong>@{s.handle}</strong>
+  if (!list.data || (chars.length === 0 && !o.remoteOwner)) return <strong>@{s.handle}</strong>
   return (
     <>
       <label className="small muted" htmlFor="account-switcher">
         Acting as
       </label>
       <select id="account-switcher" className="account-switcher" value={s.did} disabled={sw.busy} onChange={(e) => sw.run(e.target.value)}>
-        <optgroup label="You">
-          <option value={o.did}>@{o.handle}</option>
-        </optgroup>
+        {!o.remoteOwner && (
+          <optgroup label="You">
+            <option value={o.did}>@{o.handle}</option>
+          </optgroup>
+        )}
         <optgroup label="Your characters">
           {chars.map((c) => (
             <option key={c.did} value={c.did}>
@@ -182,6 +207,9 @@ function SignIn() {
   const [autofillRun, setAutofillRun] = useState(0)
   const q = useSearch()
   const returning = q.get('signin') === 'device'
+  const ownerReturn = q.get('signin') === 'owner'
+  // an owner hosted elsewhere signs in at its own server: its host, once the identifier says so
+  const [elsewhere, setElsewhere] = useState<string>()
   const providers = useLoad<{ providers: Provider[] }>(() => call('vlpds.server.describeSignInProviders'), []).data?.providers ?? []
 
   useEffect(() => {
@@ -196,6 +224,40 @@ function SignIn() {
         pickup = undefined
       })
   }, [returning])
+
+  // back from an owner's own server (/oauth/owner/start): pick up the sign-in, once
+  useEffect(() => {
+    if (!ownerReturn) return
+    call('vlpds.account.createOwnerSession', { method: 'POST' })
+      .then((out) => {
+        setSession(out)
+        navigate('/account', { replace: true })
+      })
+      .catch((e) => {
+        setError(e instanceof XrpcError && e.status === 401 ? new Error('That sign-in has expired or was already used. Try again.') : e)
+        navigate('/account', { replace: true })
+      })
+  }, [ownerReturn])
+
+  // what's typed: hosted on another server? (the same answer for every account here)
+  useEffect(() => {
+    const v = identifier.trim().replace(/^@/, '').toLowerCase()
+    if (!v || v.includes('@') || (!v.includes('.') && !v.startsWith('did:'))) {
+      setElsewhere(undefined)
+      return
+    }
+    const ctl = new AbortController()
+    const t = setTimeout(() => {
+      fetch(`/oauth/owner/where?identifier=${encodeURIComponent(v)}`, { signal: ctl.signal, credentials: 'omit' })
+        .then((r) => (r.ok ? r.json() : {}))
+        .then((j: { host?: string }) => setElsewhere(j.host))
+        .catch(() => {})
+    }, 450)
+    return () => {
+      clearTimeout(t)
+      ctl.abort()
+    }
+  }, [identifier])
 
   // autofill: offer this site's passkeys in the identifier field's suggestions.
   // Nobody asked for this request, so its failures (aborted, dismissed, a host
@@ -257,6 +319,11 @@ function SignIn() {
 
   const submit = (e: FormEvent) => {
     e.preventDefault()
+    if (elsewhere && step === 'password') {
+      // its own server signs it in; nothing typed here goes anywhere
+      location.href = `/oauth/owner/start?identifier=${encodeURIComponent(identifier.trim().replace(/^@/, ''))}`
+      return
+    }
     // a passkey picked from autofill mid-request would race the password's session
     autofill.current?.abort()
     void run(async () => {
@@ -312,9 +379,15 @@ function SignIn() {
                       autoFocus
                     />
                   </Field>
-                  <Field label="Password">
-                    <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
-                  </Field>
+                  {elsewhere ? (
+                    <p className="small muted">
+                      This account is on {elsewhere}. You'll sign in there, then come back here to work on its characters.
+                    </p>
+                  ) : (
+                    <Field label="Password">
+                      <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+                    </Field>
+                  )}
                 </>
               ) : (
                 <>
@@ -376,7 +449,7 @@ function SignIn() {
                 )}
                 <button type="submit" className={`btn ${step === 'password' || !canPasskey ? 'primary' : ''}`} disabled={busy}>
                   {busy && <Spinner />}
-                  {step !== 'password' ? 'Verify and sign in' : 'Sign in'}
+                  {step !== 'password' ? 'Verify and sign in' : elsewhere ? `Continue at ${elsewhere}` : 'Sign in'}
                 </button>
               </div>
             </form>

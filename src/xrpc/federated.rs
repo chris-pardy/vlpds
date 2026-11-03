@@ -1380,7 +1380,7 @@ async fn create_federated_session(
         .accounts
         .iter()
         .enumerate()
-        .filter(|(_, a)| a.app_handoff_until >= now)
+        .filter(|(_, a)| a.app_handoff_until >= now && a.remote_handle.is_none())
         .max_by_key(|(_, a)| a.authenticated_at)
         .map(|(i, _)| i)
     else {

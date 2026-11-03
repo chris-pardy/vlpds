@@ -22,6 +22,8 @@ export type Session = {
   emailConfirmed?: boolean
   active?: boolean
   status?: string
+  /** An owner hosted on another server (vlpds.account.createOwnerSession): it works only as its characters here. */
+  remoteOwner?: boolean
 }
 
 type Params = Record<string, string | number | boolean | string[] | undefined | null>
