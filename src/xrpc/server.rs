@@ -248,9 +248,10 @@ pub(super) fn is_takendown_account(a: &Account) -> bool {
 
 /// 503 `Overloaded` instead of queueing when every Argon2 permit stays busy.
 pub(super) async fn verify_password(a: &Account, password: &str) -> XResult<bool> {
-    if password.len() > OLD_PASSWORD_MAX_LENGTH || a.password_hash.is_empty() {
+    if password.len() > OLD_PASSWORD_MAX_LENGTH {
         return Ok(false);
     }
+    // an empty hash still costs the Argon2 work (try_verify_password_hash)
     Ok(state::try_verify_password_hash(&a.password_hash, password).await?)
 }
 

@@ -821,9 +821,26 @@ pub fn hash_password_blocking(password: &str) -> String {
         .to_string()
 }
 
-/// Sheds ([`Argon2Busy`]) after [`ARGON2_MAX_WAIT`].
+/// Sheds ([`Argon2Busy`]) after [`ARGON2_MAX_WAIT`]. An account with no
+/// password (`phc` empty: a passkey, provider or controlled account) costs
+/// the same Argon2 work as one with, against a throwaway hash, so timing
+/// doesn't tell them apart; it never matches.
 pub async fn try_verify_password_hash(phc: &str, password: &str) -> Result<bool, Argon2Busy> {
     let _p = argon2_permit(Some(ARGON2_MAX_WAIT)).await?;
+    if phc.is_empty() {
+        static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let dummy = match DUMMY.get() {
+            Some(d) => d.clone(),
+            None => {
+                let d = tokio::task::spawn_blocking(|| hash_password_blocking("vlpds: no password"))
+                    .await
+                    .expect("argon2 task");
+                DUMMY.get_or_init(|| d).clone()
+            }
+        };
+        verify_blocking(&dummy, password).await;
+        return Ok(false);
+    }
     Ok(verify_blocking(phc, password).await)
 }
 

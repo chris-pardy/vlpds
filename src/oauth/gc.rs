@@ -297,6 +297,8 @@ mod tests {
             space_collections: None,
             created_ip: None,
             ip: None,
+            controller: None,
+            controller_epoch: String::new(),
         };
 
         assert!(!session_expired(&s, now));

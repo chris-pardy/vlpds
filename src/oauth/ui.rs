@@ -262,6 +262,10 @@ pub struct LoginForm<'a> {
     pub providers: &'a [ProviderLink],
     /// `/oauth/account` only: signing in to change sign-in methods.
     pub step_up: Option<StepUp<'a>>,
+    /// `--controlled-accounts`: say that a character signs in through its
+    /// owner. Shown on every sign-in, whatever the identifier, so it says
+    /// nothing about any account.
+    pub owner_hint: bool,
 }
 
 /// `/oauth/account` asking for the sign-in that adding or removing a
@@ -495,6 +499,9 @@ This browser hasn't signed in here yet, or it was more than 10 minutes ago.</p>"
             if f.identifier.is_empty() { " autofocus" } else { "" },
             if f.identifier.is_empty() { "" } else { " autofocus" }
         )),
+    }
+    if f.second.is_none() && f.owner_hint {
+        b.push_str("<p class=\"hint\">Signing in to a character or pen name? Sign in with your own account.</p>");
     }
     b.push_str("<div class=\"row\">");
     // Enter submits with the form's first submit button: Sign in, not Cancel
@@ -986,6 +993,32 @@ pub fn chooser(br: &Brand, ctx: &Ctx, accounts: &[(String, String)]) -> String {
     page(br, "Choose an account", &b)
 }
 
+/// `--controlled-accounts`: after `owner` signed in, which account the app
+/// gets: the owner itself or one of its characters. Shown only to the
+/// signed-in owner, so it gives nothing away.
+pub fn character_chooser(br: &Brand, ctx: &Ctx, owner: (&str, &str), characters: &[(String, String)]) -> String {
+    let mut b = format!("<h1>Continue as</h1><p class=\"muted\">to</p>{}", client_block(ctx));
+    let row = |did: &str, handle: &str, note: &str| {
+        format!(
+            "<div class=\"acct\"><div class=\"who\"><b>@{}</b><div class=\"muted\">{}</div></div>\
+<form method=\"post\" action=\"/oauth/authorize/act-as\">{}<input type=\"hidden\" name=\"did\" value=\"{}\"><button type=\"submit\" class=\"primary\">Continue</button></form></div>",
+            e(handle),
+            e(note),
+            hidden(ctx),
+            e(did)
+        )
+    };
+    b.push_str(&row(owner.0, owner.1, "You"));
+    for (did, handle) in characters {
+        b.push_str(&row(did, handle, "Your character"));
+    }
+    b.push_str(&format!(
+        "<div class=\"row\"><form method=\"post\" action=\"/oauth/authorize/consent\">{}<button type=\"submit\" name=\"action\" value=\"deny\">Cancel</button></form></div>",
+        hidden(ctx)
+    ));
+    page(br, "Continue as", &b)
+}
+
 fn lines_html(lines: &[Line]) -> String {
     if lines.is_empty() {
         return String::new();
@@ -1067,12 +1100,22 @@ fn row_html(i: usize, r: &Row) -> String {
 /// value is its grant keys ([`rollup::grant_key`]); a row without a
 /// checkbox posts them in a hidden field. The requested scopes, grouped
 /// by row, are at the bottom.
-pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, rows: &[Row]) -> String {
+/// `owner`: the signed-in account's handle when `handle` is one of its
+/// characters (`--controlled-accounts`), which the app gets access to.
+pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, owner: Option<&str>, rows: &[Row]) -> String {
+    let who = match owner {
+        Some(o) => format!(
+            "<p class=\"muted\">Signed in as <b>@{}</b>, continuing as your character <b>@{}</b></p>",
+            e(o),
+            e(handle)
+        ),
+        None => format!("<p class=\"muted\">Signed in as <b>@{}</b></p>", e(handle)),
+    };
     let mut b = format!(
-        "<h1>Authorize access</h1><p class=\"muted\">Signed in as <b>@{}</b></p>{}\
+        "<h1>Authorize access</h1>{}{}\
 <form method=\"post\" action=\"/oauth/authorize/consent\">{}<input type=\"hidden\" name=\"did\" value=\"{}\">\
 <p class=\"lead\">It will be able to:</p><ul class=\"rows\">",
-        e(handle),
+        who,
         client_block(ctx),
         hidden(ctx),
         e(did)
@@ -1273,7 +1316,7 @@ pub(crate) mod tests {
             server_name: "vlpds",
         };
         let rows = rollup::rows(&Request { scope, sets, client_id, loopback: false, names });
-        consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", &rows)
+        consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, &rows)
     }
 
     fn posted(html: &str) -> Vec<String> {
@@ -1403,7 +1446,7 @@ pub(crate) mod tests {
             warnings: vec!["<zx>".into()],
         };
         let ctx = Ctx { request_uri: "r", csrf: "c", client_id: "x", loopback: true, server_name: "s" };
-        let html = consent(&Brand::default(), &ctx, "d", "h", &[row]);
+        let html = consent(&Brand::default(), &ctx, "d", "h", None, &[row]);
         for bad in ["<zb>", "<zi>", "<zu>", "<zs>", "<zp>d", "<zt>", "<zw>", "<zx>", "<zo>", "<zg>"] {
             assert!(!html.contains(bad), "{bad}: {html}");
         }
@@ -1489,8 +1532,8 @@ pub(crate) mod tests {
             server_name: "pds.tidepool.example",
         };
         let rows = rollup::rows(&Request { scope, sets: &[], client_id: ctx.client_id, loopback: false, names: None });
-        let plain = consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", &rows);
-        let html = consent(&br, &ctx, "did:plc:abc", "alice.test", &rows);
+        let plain = consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, &rows);
+        let html = consent(&br, &ctx, "did:plc:abc", "alice.test", None, &rows);
         assert_eq!(card(&html), card(&plain), "the client block, rows and buttons are untouched");
         assert!(card(&html).contains(
             "<div class=\"client\"><b>app.example</b><code>https://app.example/client-metadata.json</code></div>"
@@ -1559,7 +1602,7 @@ pub(crate) mod tests {
         let scope = "atproto account:email repo:app.bsky.feed.post repo:app.bsky.feed.like blob:image/*";
         let rows = rollup::rows(&Request { scope, sets: &[], client_id, loopback: false, names: None });
         let pages = [
-            ("consent", consent(br, &ctx, "did:plc:abc", "alice.tidepool.example", &rows)),
+            ("consent", consent(br, &ctx, "did:plc:abc", "alice.tidepool.example", None, &rows)),
             (
                 "sign-in",
                 login(
@@ -1573,6 +1616,7 @@ pub(crate) mod tests {
                         passkey: None,
                         providers: &[],
                         step_up: None,
+                        owner_hint: false,
                     },
                     "",
                 ),

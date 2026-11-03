@@ -94,6 +94,32 @@ atproto client already knows how to sign in with an identifier and a password an
 "its own" repo; a header would need custom client code, and every write and upload path would have
 to learn a second notion of who the caller is.
 
+## Signing in to apps as a character (OAuth)
+
+A character has no password, passkey or email, so on the OAuth pages its **owner signs in** and
+then picks it. Before that, a character looks exactly like any other account: the same sign-in
+page (with a line, shown for every account, "Signing in to a character or pen name? Sign in with
+your own account."), the same "Invalid handle or password" for any password, and the same Argon2
+work (an account with no password is checked against a throwaway hash), so neither the pages nor
+their timing tell anyone it's a character, let alone whose.
+
+Once the owner has signed in on this device:
+
+| The app's `login_hint` | What happens |
+| --- | --- |
+| names the owner | consent as the owner, no chooser |
+| names one of its characters | straight to consent as that character |
+| anything else, or none | **Continue as**: the owner or one of its characters |
+
+With the owner already signed in on the device, a hint naming one of its characters goes straight
+to that character's consent without signing in again. An owner with no characters never sees the
+chooser. The consent screen says "Signed in as @owner, continuing as your character @character".
+
+The app's token is the character's (`sub` is its DID); nothing in it, or in `getSession`, names
+the owner. The session records its owner on the server: every refresh checks the owner is still
+attached and still on the same credential epoch, so detaching the owner, or its password change or
+sign-out everywhere, ends its characters' app sessions too.
+
 ## The controller's own session
 
 `vlpds.account.createControlledSession { account }` with the controller's full session returns a

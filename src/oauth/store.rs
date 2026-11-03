@@ -107,6 +107,15 @@ pub struct RequestData {
     /// passkey: what the account will be, its DID minted ahead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_signup: Option<PasskeySignup>,
+    /// `--controlled-accounts`: the request is for a character of this
+    /// account (its controller), which signed in on this device and chose
+    /// it. `did`, once set, is the character's; the device login, passkey
+    /// and `controller_epoch` are the controller's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    /// The controller's credential epoch at the approval.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub controller_epoch: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -245,6 +254,14 @@ pub struct Session {
     pub created_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip: Option<String>,
+    /// A character's session its controller approved (RequestData::
+    /// controller): it ends once the controller is detached or (a
+    /// controller hosted here) its credential epoch changes, checked at
+    /// every refresh. Never shown to the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub controller_epoch: String,
 }
 
 pub fn session_key(id: &str) -> String {
@@ -503,6 +520,8 @@ mod tests {
             space_collections: None,
             created_ip: None,
             ip: None,
+            controller: None,
+            controller_epoch: String::new(),
         };
 
         let key = [7u8; 32];
