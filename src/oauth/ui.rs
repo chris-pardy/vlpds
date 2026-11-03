@@ -350,6 +350,37 @@ var g=document.getElementById('pk-go');if(g){g.hidden=false;g.addEventListener('
 if(d.mode==='signin'&&PublicKeyCredential.isConditionalMediationAvailable)\
 PublicKeyCredential.isConditionalMediationAvailable().then(function(a){if(a)go('conditional')})})();";
 
+/// `--controlled-accounts`: on the sign-in page, an identifier hosted on
+/// another server (asked of `/oauth/owner/where` as it's typed) hides the
+/// password, which isn't this server's to take, and the button says where
+/// the sign-in goes. The post is the same form: the server sends it there.
+pub const OWNER_JS: &str = "(function(){var f=document.getElementById('identifier');if(!f||!window.fetch)return;\
+var F=f.form,p=document.getElementById('password'),l=F.querySelector('label[for=password]'),b=F.querySelector('button[value=sign-in]');\
+if(!p||!b)return;var B=b.textContent,t,last;\
+function set(h){var on=!!h;p.hidden=on;if(l)l.hidden=on;p.required=!on;if(on)p.value='';b.textContent=on?'Continue at '+h:B}\
+function v(){return f.value.trim().replace(/^@/,'').toLowerCase()}\
+function look(){var x=v();if(x===last)return;last=x;if(!x||x.indexOf('@')>=0||(x.indexOf('.')<0&&x.indexOf('did:')!==0)){set();return}\
+fetch('/oauth/owner/where?identifier='+encodeURIComponent(x),{credentials:'omit'}).then(function(r){return r.ok?r.json():{}})\
+.then(function(j){if(v()===x)set(j.host)},function(){})}\
+f.addEventListener('input',function(){clearTimeout(t);t=setTimeout(look,450)});f.addEventListener('change',look);look()})();";
+
+static OWNER_JS_HASH: LazyLock<String> =
+    LazyLock::new(|| base64::engine::general_purpose::STANDARD.encode(sha256(OWNER_JS)));
+
+/// The sign-in page's CSP: [`csp_passkey`], plus with `owner` the owner
+/// script and its lookup (same origin).
+pub fn csp_login(brand: &Brand, form_action: &[String], owner: bool) -> String {
+    match owner {
+        true => format!(
+            "{}; script-src 'sha256-{}' 'sha256-{}'; connect-src 'self'",
+            csp(brand, form_action),
+            *PASSKEY_JS_HASH,
+            *OWNER_JS_HASH
+        ),
+        false => csp_passkey(brand, form_action),
+    }
+}
+
 static PASSKEY_JS_HASH: LazyLock<String> =
     LazyLock::new(|| base64::engine::general_purpose::STANDARD.encode(sha256(PASSKEY_JS)));
 
@@ -532,7 +563,14 @@ This browser hasn't signed in here yet, or it was more than 10 minutes ago.</p>"
             e(&screen_url(c, "sign-up"))
         ));
     }
-    page_with_script(br, "Sign in", &b, if script { PASSKEY_JS } else { "" })
+    let owner_js = f.second.is_none() && f.owner_hint;
+    let js = match (script, owner_js) {
+        (true, true) => format!("{PASSKEY_JS}</script><script>{OWNER_JS}"),
+        (true, false) => PASSKEY_JS.to_string(),
+        (false, true) => OWNER_JS.to_string(),
+        (false, false) => String::new(),
+    };
+    page_with_script(br, "Sign in", &b, &js)
 }
 
 fn screen_url(c: &Ctx, screen: &str) -> String {
@@ -996,7 +1034,14 @@ pub fn chooser(br: &Brand, ctx: &Ctx, accounts: &[(String, String)]) -> String {
 /// `--controlled-accounts`: after `owner` signed in, which account the app
 /// gets: the owner itself or one of its characters. Shown only to the
 /// signed-in owner, so it gives nothing away.
-pub fn character_chooser(br: &Brand, ctx: &Ctx, owner: (&str, &str), characters: &[(String, String)]) -> String {
+/// `owner` None: an owner on another server, which goes on only as one of
+/// its characters.
+pub fn character_chooser(
+    br: &Brand,
+    ctx: &Ctx,
+    owner: Option<(&str, &str)>,
+    characters: &[(String, String)],
+) -> String {
     let mut b = format!("<h1>Continue as</h1><p class=\"muted\">to</p>{}", client_block(ctx));
     let row = |did: &str, handle: &str, note: &str| {
         format!(
@@ -1008,7 +1053,9 @@ pub fn character_chooser(br: &Brand, ctx: &Ctx, owner: (&str, &str), characters:
             e(did)
         )
     };
-    b.push_str(&row(owner.0, owner.1, "You"));
+    if let Some((did, handle)) = owner {
+        b.push_str(&row(did, handle, "You"));
+    }
     for (did, handle) in characters {
         b.push_str(&row(did, handle, "Your character"));
     }

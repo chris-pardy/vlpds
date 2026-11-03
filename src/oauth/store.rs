@@ -377,6 +377,11 @@ pub struct DeviceAccount {
     /// page may trade it once for a session (`createFederatedSession`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub app_handoff_until: i64,
+    /// `--controlled-accounts`: an owner hosted on another server, signed in
+    /// there (xrpc::owner_signin), by its handle. It has no account here: it
+    /// can only go on as one of its characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_handle: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

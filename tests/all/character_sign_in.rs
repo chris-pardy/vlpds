@@ -34,8 +34,12 @@ async fn admin(s: &Srv, nsid: &str, body: J) -> (u16, J) {
 }
 
 async fn allow(s: &Srv, b: &mut Browser, ru: &str, html: &str, did: &str) -> Page {
-    b.post(s, "/oauth/authorize/consent", &[("request_uri", ru), ("csrf", &csrf_of(html)), ("did", did), ("action", "allow")])
-        .await
+    b.post(
+        s,
+        "/oauth/authorize/consent",
+        &[("request_uri", ru), ("csrf", &csrf_of(html)), ("did", did), ("action", "allow")],
+    )
+    .await
 }
 
 fn code_of(p: &Page) -> String {
@@ -137,9 +141,9 @@ async fn the_owner_picks_without_a_hint_and_a_hint_naming_it_skips_the_chooser()
         html
     };
     assert!(html.contains("Continue as"), "{html}");
-    let (_, _, html) =
-        b.post(&s, "/oauth/authorize/act-as", &[("request_uri", &ru), ("csrf", &csrf_of(&html)), ("did", &owner.did)])
-            .await;
+    let (_, _, html) = b
+        .post(&s, "/oauth/authorize/act-as", &[("request_uri", &ru), ("csrf", &csrf_of(&html)), ("did", &owner.did)])
+        .await;
     assert!(html.contains("Authorize access") && !html.contains("your character"), "{html}");
     let code = code_of(&allow(&s, &mut b, &ru, &html, &owner.did).await);
     assert_eq!(exchange(&s, &f, &code, &p, &[]).await.body["sub"], json!(owner.did));
@@ -174,7 +178,8 @@ async fn nobody_else_gets_a_character() {
     assert!(html.contains("Authorize access") && html.contains(&other.handle), "{html}");
     assert!(!html.contains("your character"), "{html}");
     // forged posts for the character are refused
-    let (st, _, _) = b.post(&s, "/oauth/authorize/act-as", &[("request_uri", &ru), ("csrf", &csrf), ("did", &gob)]).await;
+    let (st, _, _) =
+        b.post(&s, "/oauth/authorize/act-as", &[("request_uri", &ru), ("csrf", &csrf), ("did", &gob)]).await;
     assert_eq!(st, 401);
     let (st, _, _) = allow(&s, &mut b, &ru, &html, &gob).await;
     assert_eq!(st, 401);
@@ -196,7 +201,11 @@ async fn a_character_fails_sign_in_like_any_account() {
         let (st, _, html) = b.sign_in(&s, &ru, &csrf_of(&html), who, "not the password").await;
         // the page minus what differs per request (the identifier, csrf, request)
         let strip = |h: &str| {
-            let mut h = h.replace(who.as_str(), "WHO").replace(&csrf_of(&html), "CSRF").replace(&enc(&ru), "RU").replace(&ru, "RU");
+            let mut h = h
+                .replace(who.as_str(), "WHO")
+                .replace(&csrf_of(&html), "CSRF")
+                .replace(&enc(&ru), "RU")
+                .replace(&ru, "RU");
             for (a, z) in [("challenge\":\"", "\""), ("data-challenge=\"", "\"")] {
                 while let Some(i) = h.find(a) {
                     let j = h[i + a.len()..].find(z).unwrap() + i + a.len();
@@ -220,4 +229,138 @@ async fn a_character_fails_sign_in_like_any_account() {
     }
     assert_eq!(pages[0], pages[2]);
     assert_eq!(pages[1], pages[3]);
+}
+
+/// Two servers on one PLC: `here` hosts the characters, `there` their owner.
+async fn two_servers() -> (Srv, Srv) {
+    use std::sync::Arc;
+    let plc = vlpds::plc::mock::MockPlc::start().await;
+    let rot = Arc::new(vlatproto::crypto::Keypair::generate());
+    let (u1, r1) = (plc.url.clone(), rot.clone());
+    let here = spawn_with(move |c| {
+        crate::common::use_plc(c, u1, r1);
+        c.controlled_accounts = true;
+        c.admin_token = "t0ken".into();
+    })
+    .await;
+    let (u2, r2) = (plc.url.clone(), rot.clone());
+    let there = spawn_with(move |c| {
+        crate::common::use_plc(c, u2, r2);
+        c.service_did = "did:web:there.test".into();
+    })
+    .await;
+    std::mem::forget(plc);
+    (here, there)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_owner_on_another_server_signs_in_there() {
+    let (here, there) = two_servers().await;
+    // the owner, on the other server, with a confirmed email
+    let owner = create_account(&there, "remote").await;
+    there.bearer(&owner.jwt, "com.atproto.server.requestEmailConfirmation", true, Some(json!({}))).await;
+    let tok = dev_mail_token(&there, "remote@example.com", "confirm_email").await;
+    let (st, j) = there
+        .bearer(
+            &owner.jwt,
+            "com.atproto.server.confirmEmail",
+            true,
+            Some(json!({"email": "remote@example.com", "token": tok})),
+        )
+        .await;
+    assert_eq!(st, 200, "{j}");
+    // a character here, converted to be driven by it
+    let gob = create_account(&here, "gob").await;
+    let (st, j) = admin(
+        &here,
+        "vlpds.admin.setAccountControllers",
+        json!({"did": gob.did, "controllers": [owner.did], "removePassword": true}),
+    )
+    .await;
+    assert_eq!(st, 200, "{j}");
+
+    // the lookup: elsewhere for the owner, nothing for accounts here
+    let w = here.get_json(&format!("/oauth/owner/where?identifier={}", enc(&owner.did))).await;
+    assert!(w["host"].is_string(), "{w}");
+    for local in [&gob.did, &gob.handle] {
+        let w = here.get_json(&format!("/oauth/owner/where?identifier={}", enc(local))).await;
+        assert_eq!(w, json!({}));
+    }
+
+    // an app asks for the character
+    let key = DpopKey::new();
+    let f = Flow::loopback("atproto", &key).with("login_hint", &gob.handle);
+    let p = pkce();
+    let ru = f.request_uri(&here, &p, "s").await;
+    let mut b = Browser::default();
+    let (_, h, html) = b.authorize(&here, &f, &ru).await;
+    let csp = h.get("content-security-policy").unwrap().to_str().unwrap().to_string();
+    assert!(csp.contains("connect-src 'self'") && html.contains("/oauth/owner/where"), "{csp}");
+    // the owner's identifier, any password: off to its own server
+    let (st, h, body) = b.sign_in(&here, &ru, &csrf_of(&html), &owner.did, "typed by mistake").await;
+    assert_eq!(st, 303, "{body}");
+    let to = h.get("location").unwrap().to_str().unwrap().to_string();
+    assert!(to.starts_with(&format!("{}/oauth/authorize?", there.base)), "{to}");
+
+    // there: sign in and allow (its own browser: cookies don't care about ports)
+    let mut b2 = Browser::default();
+    let (st, _, html) = b2.get(&there, &to).await;
+    assert_eq!(st, 200, "{html}");
+    let ru2 = hidden_field(&html, "request_uri").unwrap();
+    let (st, _, html) = b2.sign_in(&there, &ru2, &csrf_of(&html), &owner.handle, PASSWORD).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Authorize access"), "{html}");
+    let (st, h, body) = b2
+        .post(
+            &there,
+            "/oauth/authorize/consent",
+            &[("request_uri", &ru2), ("csrf", &csrf_of(&html)), ("did", &owner.did), ("action", "allow")],
+        )
+        .await;
+    assert_eq!(st, 303, "{body}");
+    let back = h.get("location").unwrap().to_str().unwrap().to_string();
+    assert!(back.starts_with(&format!("{}/oauth/owner/callback?", here.base)), "{back}");
+
+    // back here: the hint names its character, so straight to its consent
+    let (st, _, html) = b.get(&here, &back).await;
+    assert_eq!(st, 200, "{html}");
+    assert!(html.contains("Authorize access") && html.contains("continuing as your character"), "{html}");
+    let code = code_of(&allow(&here, &mut b, &ru, &html, &gob.did).await);
+    let r = exchange(&here, &f, &code, &p, &[]).await;
+    assert_eq!(r.body["sub"], json!(gob.did), "{}", r.body);
+
+    // the owner's confirmed email is where the character's mail goes now
+    let row = match here.app.get_private(&format!("_controls:{}", owner.did), "contact").await {
+        Ok(Some(r)) => r,
+        _ => panic!("the owner's email is kept"),
+    };
+    let row: J = serde_json::from_slice(&row).unwrap();
+    assert_eq!(row["email"], json!("remote@example.com"));
+
+    // with no hint, the remote owner gets only its characters (no "You")
+    let f2 = Flow::loopback("atproto", &key);
+    let ru = f2.request_uri(&here, &pkce(), "s2").await;
+    let (_, _, html) = b.authorize(&here, &f2, &ru).await;
+    let html = if html.contains("Choose an account") {
+        b.post(
+            &here,
+            "/oauth/authorize/select",
+            &[("request_uri", &ru), ("csrf", &csrf_of(&html)), ("did", &owner.did)],
+        )
+        .await
+        .2
+    } else {
+        html
+    };
+    assert!(
+        html.contains("Continue as") && html.contains(&gob.handle) && !html.contains("<div class=\"muted\">You</div>"),
+        "{html}"
+    );
+    // and it can't consent as itself here
+    let (st, _, _) = b
+        .post(&here, "/oauth/authorize/act-as", &[("request_uri", &ru), ("csrf", &csrf_of(&html)), ("did", &owner.did)])
+        .await;
+    assert_ne!(st, 303);
+    let (st, _, _) = allow(&here, &mut b, &ru, &html, &owner.did).await;
+    assert_eq!(st, 401);
 }

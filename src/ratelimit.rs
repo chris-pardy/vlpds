@@ -1516,7 +1516,11 @@ pub async fn layer(
     let post = req.method() == axum::http::Method::POST;
     let oauth_form = (post && OAUTH_FORM_PATHS.contains(&path))
         || FEDERATED_PATHS.contains(&path)
-        || path.starts_with("/oauth/federated/callback/");
+        || path.starts_with("/oauth/federated/callback/")
+        // an owner on another server (xrpc::owner_signin): the lookup the
+        // sign-in page makes as a handle is typed, and the way back
+        || path == "/oauth/owner/where"
+        || path == "/oauth/owner/callback";
     let oauth_endpoint = post && OAUTH_IP_PATHS.contains(&path);
     if !oauth_form && !oauth_endpoint && (!path.starts_with("/xrpc/") || unlimited_path(path)) {
         return next.run(req).await;

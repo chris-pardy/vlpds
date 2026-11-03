@@ -2239,8 +2239,7 @@ async fn create_session_inner(
     };
     let include_email = shows_email(app_pass.as_ref());
     let (access, refresh) =
-        create_session_tokens_for(app, &acct.did, app_pass, soft_deleted, Some(epoch.as_str()), None, ip, None)
-            .await?;
+        create_session_tokens_for(app, &acct.did, app_pass, soft_deleted, Some(epoch.as_str()), None, ip, None).await?;
     let ua = super::signin::user_agent(headers);
     // a new browser gets its device cookie here, as on the OAuth pages
     let mut set_cookie = None;

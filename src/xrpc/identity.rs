@@ -314,7 +314,7 @@ pub(crate) async fn verified_handle(app: &App, did: &str) -> Option<String> {
 /// client can look up any identity through its PDS. The handle is
 /// "handle.invalid" unless it resolves back to the DID. `fresh` skips the
 /// resolver's cache.
-async fn identity_info(app: &App, identifier: &str, fresh: bool) -> XResult<(Option<Account>, J)> {
+pub(super) async fn identity_info(app: &App, identifier: &str, fresh: bool) -> XResult<(Option<Account>, J)> {
     let bad_ident = || XrpcError::bad("InvalidRequest", "Error: identifier must be a valid at-identifier");
     let not_found = |h: &str| XrpcError::bad("HandleNotFound", format!("Unable to resolve handle: {h}"));
     let (did, by_handle) = if identifier.starts_with("did:") {

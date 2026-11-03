@@ -45,7 +45,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.admin.getControlledAccounts", get(get_controlled_accounts))
 }
 
-fn index_routing(controller: &str) -> String {
+pub(super) fn index_routing(controller: &str) -> String {
     format!("_controls:{controller}")
 }
 
@@ -79,17 +79,27 @@ fn enabled(app: &App) -> XResult<()> {
 }
 
 /// Where mail for `a` goes: a controlled account's first controller (in
-/// the order attached) hosted here with an email, else its own email.
+/// the order attached) with an email: one hosted here, its own; one
+/// elsewhere, the confirmed email its server gave at its last sign-in here
+/// (xrpc::owner_signin). Else the account's own email.
 pub(super) async fn contact_email(app: &App, a: &Account) -> Option<String> {
     if app.config.controlled_accounts {
         for c in controllers(a) {
-            if let Ok(ctrl) = super::internal::account_anywhere(app, &c).await {
-                if super::server::is_takendown_account(&ctrl) {
-                    continue;
+            match super::internal::account_anywhere(app, &c).await {
+                Ok(ctrl) => {
+                    if super::server::is_takendown_account(&ctrl) {
+                        continue;
+                    }
+                    if let Some(e) = ctrl.email {
+                        return Some(e);
+                    }
                 }
-                if let Some(e) = ctrl.email {
-                    return Some(e);
+                Err(e) if e.error == "AccountNotFound" => {
+                    if let Some(e) = super::owner_signin::contact_email(app, &c).await {
+                        return Some(e);
+                    }
                 }
+                Err(_) => {}
             }
         }
     }

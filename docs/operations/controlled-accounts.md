@@ -149,10 +149,34 @@ PDS (`com.atproto.server.getServiceAuth` with `aud` = this server's DID and `lxm
 
 An account hosted here must use its own session: a service JWT it minted is refused.
 
+### Signing in to apps from another server
+
+An owner hosted elsewhere (one that moved its account away, say) signs in to apps as its
+characters through **its own server**, with this one as an ordinary atproto OAuth client:
+
+1. On this server's sign-in page, the identifier it types is looked up as it types
+   (`GET /oauth/owner/where`, which answers `{"host": …}` only for an identity hosted elsewhere,
+   and the same `{}` for every account here, characters included). The password field gives way to
+   **Continue at <its server>**; a password typed anyway is dropped unread.
+2. This server pushes a request to that server's authorization server (PKCE, DPoP, `login_hint`,
+   scope `atproto account:email`, or `atproto transition:email` where granular scopes are
+   refused) and sends the browser there. Its client metadata is
+   `/oauth/owner/client-metadata.json` (a public client; a dev server uses a loopback client id).
+3. Back at `/oauth/owner/callback`, it exchanges the code, checks `sub` is the DID it started with,
+   reads the account's email with `getSession`, revokes the token and keeps nothing of the other
+   server's. The browser remembers the owner for the usual sign-in window.
+4. Then as for an owner here, except that it has no account here: the chooser lists only its
+   characters (none: "@owner has no accounts on this server"), and it can't consent as itself.
+
+The owner's email, when its server says it's confirmed, is kept for its characters' mail as
+`p/_controls:{owner}\0contact`, refreshed at each such sign-in, and only for a DID that controls
+accounts here. It is never a character's own email.
+
 ## Where their mail goes
 
 A controlled account has no email. Mail that is about acting on it goes to its **first controller
-(in the order attached) that is hosted here, active and has an email**, else to the account's own
+(in the order attached) with an email**: one hosted here and active, its own email; one elsewhere,
+the confirmed email its server gave at its last sign-in here. Else it goes to the account's own
 email if it still has one:
 
 | Mail | Goes to |
@@ -164,7 +188,8 @@ email if it still has one:
 | Email confirmation and update | the account's own address, if any (it is about that address) |
 | Password reset | none: there is no password, and no address to find it by |
 
-A controller on another server gets no mail from here.
+A controller on another server gets mail from here only once it has signed in here through its
+own server (above).
 
 ## Converting existing accounts
 

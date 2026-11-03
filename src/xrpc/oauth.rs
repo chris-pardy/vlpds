@@ -132,9 +132,7 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
         "/oauth/authorize/select"
         | "/oauth/authorize/act-as"
         | "/oauth/authorize/consent"
-        | "/oauth/authorize/sign-up" => {
-            request(params().get("request_uri"))
-        }
+        | "/oauth/authorize/sign-up" => request(params().get("request_uri")),
         // sign-in: the account's owner (its rate limits, 2FA lockout and
         // account record are there); the code step names no account, so the
         // device's pending one
@@ -822,13 +820,28 @@ fn redirect_error(app: &App, params: &AuthParams, error: &str, desc: &str) -> Re
     client_redirect(app, params, vec![("error".into(), error.into()), ("error_description".into(), desc.into())])
 }
 
-struct Flow {
+pub(super) struct Flow {
     id: String,
     uri: String,
     req: RequestData,
     client: Arc<Client>,
-    device: Device,
+    pub(super) device: Device,
     new_cookie: bool,
+}
+
+/// The OAuth request `request_id` on this device, for a flow that left and
+/// came back (xrpc::owner_signin).
+#[allow(clippy::result_large_err)]
+pub(super) async fn load_flow_for(app: &App, headers: &HeaderMap, request_id: &str) -> Result<Flow, Response> {
+    load_flow(app, headers, Some(&store::request_uri(request_id)), None).await.map_err(|e| e.into_response(app))
+}
+
+pub(super) fn login_page_for(app: &App, flow: &Flow, identifier: &str, error: Option<&str>) -> Response {
+    login_page(app, flow, identifier, error, StatusCode::OK)
+}
+
+pub(super) async fn signed_in_step_for(app: &App, flow: Flow, did: &str) -> Response {
+    signed_in_step(app, flow, did).await
 }
 
 enum FlowError {
@@ -945,6 +958,13 @@ pub(super) async fn device_accounts(app: &App, d: &Device) -> Vec<(String, Strin
         if now - a.authenticated_at > AUTHENTICATION_MAX_AGE {
             continue;
         }
+        // an owner elsewhere (xrpc::owner_signin): nothing here to re-check
+        if let Some(h) = &a.remote_handle {
+            if app.config.controlled_accounts {
+                out.push((a.did.clone(), h.clone()));
+            }
+            continue;
+        }
         if crate::xrpc::auth_epoch(app, &a.did).await.ok().as_deref() != Some(a.auth_epoch.as_str()) {
             continue;
         }
@@ -991,7 +1011,11 @@ fn login_page(app: &App, flow: &Flow, identifier: &str, error: Option<&str>, sta
         "",
     );
     let mut r = flow.page(app, body);
-    set_passkey_csp(app, &mut r, &flow.form_action());
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&ui::csp_login(&app.config.brand, &flow.form_action(), app.config.controlled_accounts))
+            .unwrap(),
+    );
     *r.status_mut() = status;
     r
 }
@@ -1053,6 +1077,13 @@ async fn set_acting(app: &App, flow: &mut Flow, controller: Option<String>) -> R
 /// account until then.
 async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
     let chars = characters_of(app, did).await;
+    let remote = flow.device.accounts.iter().find(|a| a.did == did).and_then(|a| a.remote_handle.clone());
+    if let Some(handle) = &remote {
+        if chars.is_empty() {
+            let msg = format!("@{handle} has no accounts on {}. Sign in with another account.", server_name(app));
+            return login_page(app, &flow, "", Some(&msg), StatusCode::OK);
+        }
+    }
     if chars.is_empty() {
         return match set_acting(app, &mut flow, None).await {
             Ok(()) => consent_step(app, flow, did).await,
@@ -1067,7 +1098,7 @@ async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
             Err(r) => r,
         };
     }
-    if hint.as_deref() == Some(did) {
+    if hint.as_deref() == Some(did) && remote.is_none() {
         return match set_acting(app, &mut flow, None).await {
             Ok(()) => consent_step(app, flow, did).await,
             Err(r) => r,
@@ -1077,13 +1108,17 @@ async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
     if let Err(r) = set_acting(app, &mut flow, Some(did.to_string())).await {
         return r;
     }
-    let handle = match account_any(app, did).await {
-        Ok(a) => a.handle,
-        Err(_) => return login_page(app, &flow, "", Some("Account not found"), StatusCode::OK),
+    let owner = match &remote {
+        Some(_) => None,
+        None => match account_any(app, did).await {
+            Ok(a) => Some(a.handle),
+            Err(_) => return login_page(app, &flow, "", Some("Account not found"), StatusCode::OK),
+        },
     };
     let csrf = flow.csrf(app);
     let name = server_name(app);
-    flow.page(app, ui::character_chooser(&app.config.brand, &flow.ctx(&csrf, &name), (did, &handle), &chars))
+    let owner = owner.as_deref().map(|h| (did, h));
+    flow.page(app, ui::character_chooser(&app.config.brand, &flow.ctx(&csrf, &name), owner, &chars))
 }
 
 /// The character chooser's choice: the signed-in account itself, or one of
@@ -1098,7 +1133,8 @@ async fn authorize_act_as(State(app): AppState, headers: HeaderMap, body: AxByte
     let Some(owner) = flow.req.controller.clone().filter(|o| accounts.iter().any(|(d, _)| d == o)) else {
         return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
     };
-    if did == owner {
+    let remote = flow.device.accounts.iter().any(|a| a.did == owner && a.remote_handle.is_some());
+    if did == owner && !remote {
         return match set_acting(&app, &mut flow, None).await {
             Ok(()) => consent_step(&app, flow, &did).await,
             Err(r) => r,
@@ -1147,7 +1183,11 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
     let csrf = flow.csrf(app);
     let name = server_name(app);
     let owner = match &flow.req.controller {
-        Some(c) => account_any(app, c).await.ok().map(|a| a.handle),
+        Some(c) => match account_any(app, c).await {
+            Ok(a) => Some(a.handle),
+            // an owner on another server
+            Err(_) => flow.device.accounts.iter().find(|a| a.did == *c).and_then(|a| a.remote_handle.clone()),
+        },
         None => None,
     };
     let body = ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, owner.as_deref(), &rows);
@@ -1355,6 +1395,12 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
             }
         }
         Some("none") => {
+            let accounts: Vec<(String, String)> = accounts
+                .iter()
+                .filter(|(d, _)| !flow.device.accounts.iter().any(|a| a.did == *d && a.remote_handle.is_some()))
+                .cloned()
+                .collect();
+            let hinted = hinted.filter(|(d, _)| accounts.iter().any(|(x, _)| x == d));
             let chosen = match (&hinted, accounts.len()) {
                 (Some(a), _) => a.clone(),
                 (None, 1) if hint.is_empty() => accounts[0].clone(),
@@ -1907,6 +1953,7 @@ async fn finish_device_sign_in(
         auth_epoch: epoch,
         auth_cred,
         app_handoff_until: if app_handoff { now + APP_HANDOFF_SECS } else { 0 },
+        remote_handle: None,
     });
     device.last_seen_at = now;
     store::put_device(app, device).await?;
@@ -1985,6 +2032,21 @@ async fn authorize_sign_in(
     if f.get("action").map(String::as_str) == Some("deny") {
         let _ = store::put_request(&app, &flow.id, None).await;
         return redirect_error(&app, &flow.req.params, "access_denied", "Access denied");
+    }
+    // an owner on another server: it signs in there (any password typed
+    // here is dropped unread)
+    if app.config.controlled_accounts && !f.contains_key("step") {
+        let ident = f.get("identifier").map(|s| s.trim().trim_start_matches('@').to_lowercase()).unwrap_or_default();
+        let here = match resolve_identifier(&app, &ident).await {
+            Some(d) => super::server::account_if_exists(&app, &d).await.ok().flatten().is_some(),
+            None => false,
+        };
+        if !ident.is_empty() && !here {
+            if let Some(remote) = super::owner_signin::remote_of(&app, &ident).await {
+                return super::owner_signin::start(&app, &flow.device, flow.new_cookie, Some(flow.id.clone()), remote)
+                    .await;
+            }
+        }
     }
     let client_id = flow.client.id.clone();
     let flow_key = flow.id.clone();
@@ -2352,6 +2414,7 @@ async fn signed_up(app: &App, mut flow: Flow, did: &str, auth_cred: Option<Strin
         auth_epoch: epoch,
         auth_cred,
         app_handoff_until: 0,
+        remote_handle: None,
     });
     flow.device.last_seen_at = now;
     if let Err(e) = store::put_device(app, &flow.device).await {
@@ -2981,10 +3044,11 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
     let accounts = device_accounts(&app, &flow.device).await;
     let allowed = match &flow.req.controller {
         // one of the signed-in controller's characters
-        Some(c) => {
-            accounts.iter().any(|(d, _)| d == c) && characters_of(&app, c).await.iter().any(|(d, _)| *d == did)
+        Some(c) => accounts.iter().any(|(d, _)| d == c) && characters_of(&app, c).await.iter().any(|(d, _)| *d == did),
+        None => {
+            accounts.iter().any(|(d, _)| *d == did)
+                && !flow.device.accounts.iter().any(|a| a.did == did && a.remote_handle.is_some())
         }
-        None => accounts.iter().any(|(d, _)| *d == did),
     };
     if !allowed {
         return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
@@ -4068,7 +4132,9 @@ fn account_sign_in_response(
             e.code()
         )),
         Ok(SignIn::Failed(_, e)) => redirect_to(&format!("/oauth/account?add=1&error={}{ret}", e.code())),
-        Ok(SignIn::NoAccount(_)) => redirect_to(&format!("/oauth/account?add=1&error={}{ret}", LoginError::Invalid.code())),
+        Ok(SignIn::NoAccount(_)) => {
+            redirect_to(&format!("/oauth/account?add=1&error={}{ret}", LoginError::Invalid.code()))
+        }
         Err(e) if e.status == StatusCode::SERVICE_UNAVAILABLE => {
             with_retry_after(error_page(app, e.status, "Sign-in failed", BUSY_MESSAGE))
         }
