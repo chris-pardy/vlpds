@@ -273,7 +273,10 @@ async fn revoking_a_password_or_detaching_the_controller_ends_sessions() {
     let full_refresh = Auth::Bearer(full["refreshJwt"].as_str().unwrap().into());
     set_controllers(&s, &g1, json!([]), false).await;
     refresh(&s, &full_refresh).await.err_status(400);
-    s.xrpc.post("vlpds.account.createControlledSession", &json!({"account": g1}), &ctrl.auth()).await.err(400, "InvalidRequest");
+    s.xrpc
+        .post("vlpds.account.createControlledSession", &json!({"account": g1}), &ctrl.auth())
+        .await
+        .err(400, "InvalidRequest");
     login(&s, &h1, &pw).await;
     let list = s.xrpc.get("vlpds.account.listControlledAccounts", &[], &ctrl.auth()).await.ok();
     assert_eq!(list["accounts"].as_array().unwrap().len(), 0);

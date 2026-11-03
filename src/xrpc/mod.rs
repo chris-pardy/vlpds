@@ -31,6 +31,7 @@ pub mod key_rotation;
 pub mod mfa;
 pub mod moderation;
 pub mod oauth;
+mod owner_signin;
 pub mod passkeys;
 #[doc(hidden)]
 pub mod private_rows;
@@ -320,6 +321,7 @@ pub fn router(app: Arc<App>) -> Router {
         .merge(proxy::routes())
         .merge(oauth::routes())
         .merge(federated::routes())
+        .merge(owner_signin::routes())
         .merge(internal::routes())
         .merge(space_ops::internal_routes())
         .merge(match app.config.spaces {
