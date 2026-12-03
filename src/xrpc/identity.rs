@@ -212,7 +212,7 @@ async fn local_handle_did(app: &App, handle: &str) -> XResult<Option<String>> {
 
 /// Other servers' handles resolve too: the Bluesky app resolves @-mention
 /// facets through its PDS.
-async fn resolve_any_handle(app: &App, handle: &str) -> XResult<Option<String>> {
+pub(super) async fn resolve_any_handle(app: &App, handle: &str) -> XResult<Option<String>> {
     if let Some(did) = local_handle_did(app, handle).await? {
         return Ok(Some(did));
     }

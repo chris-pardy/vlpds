@@ -76,6 +76,7 @@ mod get_blocks_index;
 mod go_checker;
 mod group_gen;
 mod groups;
+mod groups_account;
 mod groups_acting;
 mod groups_join;
 mod groups_lifecycle;

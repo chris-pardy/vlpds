@@ -517,10 +517,11 @@ async fn space_host_target(req: Request) -> Result<(Request, Option<String>), Re
     Ok((req, did))
 }
 
-/// A group's person methods (`crate::groups::join`, `moderation`) run at
-/// the owner of the group in their `group` input (the query of a GET; a
-/// person's service JWT names no account here): the group generation
-/// guard isn't forwarded.
+/// A group's person methods (`crate::groups::join`, `moderation`), and
+/// the account page's methods naming a group (`xrpc::groups_account`), run
+/// at the owner of the group in their `group` input (the query of a GET,
+/// else the body; a person's service JWT names no account here): the group
+/// generation guard isn't forwarded.
 #[allow(clippy::result_large_err)]
 async fn group_target(req: Request) -> Result<(Request, Option<String>), Response> {
     if req.method() != Method::POST {
@@ -553,7 +554,8 @@ async fn xrpc_target(
     if app.is_some_and(|a| a.config.groups)
         && (crate::groups::join::PERSON_METHODS.contains(&nsid)
             || crate::groups::moderation::PERSON_METHODS.contains(&nsid)
-            || crate::xrpc::groups_admin::METHODS.contains(&nsid))
+            || crate::xrpc::groups_admin::METHODS.contains(&nsid)
+            || crate::xrpc::groups_account::GROUP_ROUTED.contains(&nsid))
     {
         return group_target(req).await;
     }

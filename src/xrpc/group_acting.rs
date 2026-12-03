@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::space::{submit_space_guarded, with_group_retry, Space, GROUP_CHANGED};
 use super::*;
 use crate::groups::check::{self, Action, Batch};
-use crate::groups::model::{GroupPolicy, SpaceRef, MEMBERS_SPACE, SPACE_ENTRY};
+use crate::groups::model::{GroupPolicy, SpaceRef, INBOX_SPACE, INVITE, MEMBERS_SPACE, SPACE_ENTRY};
 use crate::groups::perms::{self, Access, Atom, Bundled, Narrowed};
 use crate::groups::view::{members_space, GroupView};
 use crate::groups::{check_error, policy_error, roles_refused, GroupActor};
@@ -215,6 +215,13 @@ pub(super) async fn space_writes(
     crate::groups::join::follow_up(app, group, &effects).await;
     // labels written or deleted, memberships a member deleted (ejections)
     crate::groups::moderation::record_effects(app, group, Some(&actor.member), &effects).await;
+    if space.space_type == INBOX_SPACE
+        && !own
+        && writes.iter().any(|w| !matches!(w, SpaceWrite::Delete { .. }) && write_path(w).0 == INVITE)
+    {
+        // an invite: the invitee's account page finds it by this
+        super::groups_account::note_invite(app, group, &space.authority).await;
+    }
     if bump {
         follow_now(app, group).await;
     }
