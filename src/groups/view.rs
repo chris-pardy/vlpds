@@ -87,6 +87,42 @@ impl GroupView {
         Ok(out)
     }
 
+    /// The group's own record at `path` in `space` (any space its repo is in).
+    pub async fn record(&self, space: &SpaceRef, path: &str) -> XResult<Option<Value>> {
+        let sid = state::space_id(&space.uri());
+        let k = state::space_record_key(&self.did, &sid, path);
+        match self.snap.get(k).await.map_err(XrpcError::from_err)? {
+            Some(v) => Ok(Some(record_json(&v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The group's own records of `collection` in `space`: (rkey, value).
+    pub async fn records(&self, space: &SpaceRef, collection: &str) -> XResult<Vec<(String, Value)>> {
+        let sid = state::space_id(&space.uri());
+        let mut out = Vec::new();
+        for (path, v) in self.scan_records(&sid, collection).await? {
+            out.push((path[collection.len() + 1..].to_string(), record_json(&v)?));
+        }
+        Ok(out)
+    }
+
+    /// The writer set of one of the group's spaces (the group itself left out).
+    pub async fn writers(&self, space: &SpaceRef) -> XResult<Vec<String>> {
+        let sid = state::space_id(&space.uri());
+        let base = state::space_prefix(state::SPACE_WRITER_FAMILY, &self.did, &sid);
+        let end = vlsync_store::keys::prefix_end(&base);
+        let mut iter = self.snap.scan(base.clone()..end).await.map_err(XrpcError::from_err)?;
+        let mut out = Vec::new();
+        while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
+            let did = String::from_utf8(kv.key[base.len()..].to_vec()).map_err(XrpcError::from_err)?;
+            if did != self.did {
+                out.push(did);
+            }
+        }
+        Ok(out)
+    }
+
     /// The group's record at `path` in its members space.
     pub async fn members_record(&self, path: &str) -> XResult<Option<Value>> {
         let sid = state::space_id(&members_space(&self.did).uri());

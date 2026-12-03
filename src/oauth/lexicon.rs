@@ -103,9 +103,21 @@ async fn permission_set(app: &App, nsid: &str) -> Result<J, String> {
     lexicon(app, nsid, main_def).await
 }
 
+/// `--groups`: the `org.atgrp.*` permission sets are the bundled ones, never
+/// fetched (as `groups::perms::Bundled` reads them for role checks).
+fn bundled_atgrp(app: &App, nsid: &str) -> Option<&'static J> {
+    if !app.config.groups || !nsid.starts_with("org.atgrp.") {
+        return None;
+    }
+    crate::lexicon::bundled(nsid)
+}
+
 async fn lexicon<T: Send>(app: &App, nsid: &str, check: Check<T>) -> Result<T, String> {
     if !is_nsid(nsid) {
         return Err(format!("invalid NSID {nsid}"));
+    }
+    if let Some(doc) = bundled_atgrp(app, nsid) {
+        return check(nsid, doc);
     }
     if let Some((at, doc)) = CACHE.lock().get(nsid) {
         if at.elapsed() < REFRESH {
@@ -311,6 +323,9 @@ async fn permission_set_cached(app: &Arc<App>, nsid: &str) -> Result<J, String> 
 async fn lexicon_cached<T: Send + 'static>(app: &Arc<App>, nsid: &str, check: Check<T>) -> Result<T, String> {
     if !is_nsid(nsid) {
         return Err(format!("invalid NSID {nsid}"));
+    }
+    if let Some(doc) = bundled_atgrp(app, nsid) {
+        return check(nsid, doc);
     }
     let cached = CACHE.lock().get(nsid).map(|(at, doc)| (at.elapsed() >= REFRESH, doc.clone()));
     let cached = match cached {

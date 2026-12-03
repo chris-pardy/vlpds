@@ -3393,6 +3393,8 @@ struct ServiceAuthQ {
 
 async fn get_service_auth(State(app): AppState, Auth(creds): Auth, Query(q): Query<ServiceAuthQ>) -> XResult<Json<J>> {
     let did = user_did(&creds)?;
+    // a token as the group would carry its whole name elsewhere (0027)
+    creds.refuse_group()?;
     let lxm = q.lxm.as_deref().filter(|l| !l.is_empty());
     let (aud_did, fragment) = match q.aud.split_once('#') {
         Some((d, f)) => (d, Some(f)),

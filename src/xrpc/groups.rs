@@ -171,6 +171,7 @@ async fn admin_create_group(
         },
     )
     .await?;
+    super::group_acting::follow_now(&app, &did).await;
     let who = Who::of(&creds, inp.actor.as_deref(), ip);
     let detail = json!({"handle": handle, "founder": founder});
     audit(&app, &who, "group.create", Some(&SubjectRef::account(&did)), reason.as_deref(), None, Some(detail)).await?;

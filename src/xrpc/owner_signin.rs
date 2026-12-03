@@ -47,6 +47,12 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.account.createOwnerSession", post(create_owner_session))
 }
 
+/// Signing in here as a DID hosted elsewhere: for a character's owner
+/// (`--controlled-accounts`) or a group's member (`--groups`).
+pub(super) fn enabled(app: &App) -> bool {
+    app.config.controlled_accounts || app.config.groups
+}
+
 fn callback_url(app: &App) -> String {
     format!("{}/oauth/owner/callback", app.public_url.trim_end_matches('/'))
 }
@@ -65,7 +71,7 @@ fn client_id(app: &App) -> String {
 }
 
 async fn client_metadata(State(app): AppState) -> Response {
-    if !app.config.controlled_accounts {
+    if !enabled(&app) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let name = reqwest::Url::parse(&app.public_url).ok().and_then(|u| u.host_str().map(String::from));
@@ -96,7 +102,7 @@ pub(super) struct Remote {
 /// PDS is another server. Accounts here, characters included, are None, as
 /// is anything that doesn't resolve.
 pub(super) async fn remote_of(app: &App, ident: &str) -> Option<Remote> {
-    if !app.config.controlled_accounts {
+    if !enabled(app) {
         return None;
     }
     let ident = ident.trim().trim_start_matches('@').to_lowercase();
@@ -412,7 +418,7 @@ const EXPIRED: &str = "This sign-in expired or was already used. Please start ag
 /// Back from the owner's server: only the browser that started it, once.
 async fn callback(State(app): AppState, headers: HeaderMap, Query(q): Query<CallbackQ>) -> Response {
     use crate::ratelimit as rl;
-    if !app.config.controlled_accounts {
+    if !enabled(&app) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if rl::check_ip(&[&rl::GLOBAL_IP, &rl::OAUTH_SIGN_IN_IP], 1).is_err() {

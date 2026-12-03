@@ -94,10 +94,106 @@ refuses. Roles and memberships are read from the group's own records at each
 decision, so a role change takes effect on the next credential and the next
 notification.
 
+## Signing in as a group
+
+A member signs an app in to a group over OAuth, as they would to their own
+account. The session's `did` (the token's `sub`) is the group; the member is
+recorded with it, and the token response says who with `member`.
+
+- **Choosing the group.** After signing in, the "Continue as" list shows the
+  groups hosted here that the account belongs to ("A group you're a member
+  of"). A `login_hint` naming the group goes straight to its consent once a
+  member is signed in. The sign-in form never fills in a group's handle: a
+  group has no password, so a member signs in with their own account. A
+  member from another PDS signs in there first ([owner
+  sign-in](controlled-accounts.md)), which `--groups` turns on as
+  `--controlled-accounts` does.
+- **Not a member.** An account that isn't a member of the hinted group gets
+  "You aren't a member of @group" (403), never a token for itself instead.
+- **What's granted.** The consent screen shows the request cut down to what
+  the member's roles hold now ("Signed in as @member, acting for the group
+  @group"). Whatever the roles don't hold is listed under "Not granted", and
+  the token gets only the rest. `transition:generic`, and `rpc:` for
+  methods outside `org.atgrp.*`, need a role holding the whole repo
+  (`repo:*`). A group's session never gets `account:` or `identity:`.
+- **Remembered consent** is kept per member: another member signing the same
+  app in to the group is asked again.
+- **Refresh.** At every refresh the member must still be a member, their
+  password unchanged since the approval, and the group active. Otherwise the
+  session ends (`invalid_grant`).
+- **Never full access**, whatever the client. `createAppPassword`, TOTP,
+  email, account deletion, `getServiceAuth` and the AppView proxy all refuse
+  it.
+- **Making a group.** `prompt=create` with a scope that asks to act as a group
+  (its meta or members space, `include:org.atgrp.authManage*` or
+  `authModerate`, or an `org.atgrp` moderation method) shows a page with a
+  handle and display name. The signed-in account founds the group there and
+  then approves the app for it. It is rate-limited as sign-ups are.
+
+## Acting as the group
+
+Every request on a group's session is checked twice: the token's scope first
+(`403 ScopeMissingError`), then the member's roles as they stand now (`403
+Forbidden` "Your roles in the group do not allow this operation"). Taking a
+role away narrows every session of that member at once, with no new token.
+
+A write as the group is checked as one batch, judged by the roles before it:
+
+- **Placement.** Each `org.atgrp.*` record has its space, key and shape (an
+  `org.atgrp.about` only at `meta/self`; a role ID of 3 to 64 lowercase
+  letters or dashes; a membership keyed by a DID, never the group's). Records
+  in those spaces are validated against the bundled lexicons even with
+  `validate: false`. Apps may keep their own collections in the meta space.
+- **Escalation.** A member assigns only the roles their `canAssign` names,
+  can't strip or remove someone holding a role they can't assign
+  (`NotAssignable`), and grants no permission they don't hold
+  (`ScopeNotHeld`). A policy update grants no more than its maker holds
+  (`NotAuthorized`).
+- **The last admin.** No write may leave the group without an admin
+  (`LastConfigurer`). A batch counts as it lands, so a handover in one
+  `applyWrites` is fine.
+- **The host's records.** The space index (`org.atgrp.space`) and each
+  space's published policy are the host's: writes to them are refused.
+
+`createSpace`, `updateSpace` and `deleteSpace` work as the group under
+`org.atgrp.policy` only, naming roles the group has. The meta and members
+spaces come with the group: they can't be made or deleted, and the members
+space's policy can't be changed.
+
+A group's session can't use `clearRecords`, `importRepo`,
+`importSpaceMeta` or the memberspace methods (`putMembers` and the rest):
+its records change one checked write at a time, and its spaces have no
+member lists of their own. Nor can it call `getServiceAuth` or reach the
+AppView.
+
+### Follow-up
+
+After any write that changes the group's roles, memberships or spaces, the
+host brings the rest into line before it answers:
+
+- a member who may no longer write a group space is taken out of its writer
+  set;
+- the space index lists exactly the group's spaces that aren't `unlisted`;
+- space credentials the host issued to someone who may no longer read the
+  space are revoked;
+- each member's list of groups (for the sign-in chooser) is updated.
+
+It is idempotent, and runs for every group hosted on a node when the node
+starts, so a crash midway is put right then.
+
 ## Storage
 
-Nothing outside Spaces' own rows, plus one: `sV/{group}\0`, the group's
-*generation*. It counts changes to the group's roles, memberships and spaces.
+Outside Spaces' own rows:
+
+- `_groups:{member}` / `g:{group}` (private): the groups a member belongs
+  to, kept by the follow-up and checked against the group's records whenever
+  it is read.
+- `grpcred/{expiry}/{jti}` (private, on the group): the space credentials
+  issued for the group's spaces, so the follow-up can revoke those whose
+  holder lost access.
+- OAuth sessions and remembered consent for a group carry the member.
+
+And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
 A write checked against a group's roles carries the generation it was checked
 at, and the repo worker refuses it if the generation has moved since. The
 handler then checks again on the new state, so no write slips through on
@@ -146,9 +242,10 @@ Known differences:
 
 ## What's not here yet
 
-- Signing in to apps *as* a group (OAuth, as far as the member's roles
-  allow), and the role checks on what a member writes as the group.
 - `org.atgrp.requestJoin`, `leaveGroup`, join requests and invites.
 - Moderation (`org.atgrp.mod.*`).
 - Deactivating, deleting and moving groups, and the account page's Groups
   screens.
+- On a cluster, the sign-in chooser and consent read a group's records only
+  on the node holding its shard: a member signing in through another node
+  doesn't see the group yet.

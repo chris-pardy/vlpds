@@ -64,7 +64,7 @@ pub(super) async fn space_row_opt(app: &App, space: &Space) -> XResult<Option<Sp
 }
 
 /// Live spaces `did` governs, counted up to `stop_at`.
-async fn live_spaces(app: &App, did: &str, stop_at: usize) -> XResult<usize> {
+pub(super) async fn live_spaces(app: &App, did: &str, stop_at: usize) -> XResult<usize> {
     let p = app.partition(did)?;
     let prefix = state::space_did_prefix(state::SPACE_FAMILY, did);
     let mut it =
@@ -201,6 +201,11 @@ async fn create_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
     };
     let space = Space::parse(&format!("{}{did}/{space_type}/{skey}", vlatproto::syntax::SPACE_URI_PREFIX))?;
     creds.need_space(&space.target(), SpaceAccess::Manage("create"))?;
+    if let Some(actor) = creds.group() {
+        let p = inp.get("policy").ok_or_else(|| XrpcError::bad("InvalidRequest", "policy is required"))?;
+        super::group_acting::create_space(&app, actor, &space, p).await?;
+        return Ok(Json(json!({"space": space.uri})));
+    }
     let policy = req_policy(&inp)?;
     let row =
         SpaceRow { uri: space.uri.clone(), policy, created_at: vlatproto::events::now_rfc3339(), deleted_at: None };
@@ -248,6 +253,11 @@ async fn update_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
     spaces(&app)?;
     let space = req_space(&inp)?;
     let did = assert_owner(&creds, &space, SpaceAccess::Manage("update"))?;
+    if let Some(actor) = creds.group() {
+        let p = inp.get("policy").ok_or_else(|| XrpcError::bad("InvalidRequest", "policy is required"))?;
+        super::group_acting::update_space(&app, actor, &space, p).await?;
+        return Ok(StatusCode::OK);
+    }
     let policy = req_policy(&inp)?;
     assert_space_host(&app, &space).await?;
     submit_space(&app, &did, &space, SpaceOp::UpdateSpace { policy }).await?;
@@ -281,13 +291,18 @@ async fn delete_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
     let space = req_space(&inp)?;
     let did = assert_owner(&creds, &space, SpaceAccess::Manage("delete"))?;
     assert_space_host(&app, &space).await?;
-    let ack =
-        submit_space(&app, &did, &space, SpaceOp::DeleteSpace { deleted_at: vlatproto::events::now_rfc3339() }).await?;
+    let ack = match creds.group() {
+        Some(actor) => super::group_acting::delete_space(&app, actor, &space).await?,
+        None => {
+            let op = SpaceOp::DeleteSpace { deleted_at: vlatproto::events::now_rfc3339() };
+            submit_space(&app, &did, &space, op).await?
+        }
+    };
     if let SpaceAck::Deleted { already: false } = ack {
         match crate::space::host::registrations(&app, &did, &space.sid).await {
             Ok(r) if r.all().next().is_some() => {
                 let regs: Vec<_> = r.all().cloned().collect();
-                let (app, uri) = (app.clone(), space.uri.clone());
+                let (app, uri, did) = (app.clone(), space.uri.clone(), did.clone());
                 let sid = space.sid;
                 let notice = crate::space::notices::Notice::SpaceDeleted;
                 tokio::spawn(async move { crate::space::notices::notify(&app, &did, &uri, sid, regs, notice).await });
@@ -299,6 +314,9 @@ async fn delete_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
         }
     }
     delete_space_rows(&app, &space).await?;
+    if creds.group().is_some() {
+        super::group_acting::follow_now(&app, &did).await;
+    }
     Ok(StatusCode::OK)
 }
 
@@ -389,6 +407,9 @@ fn req_array<'a>(v: &'a J, k: &str) -> XResult<&'a Vec<J>> {
 /// outside a memberspace.
 async fn put_members(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<StatusCode> {
     spaces(&app)?;
+    if creds.group().is_some() {
+        return Err(crate::groups::not_as_group("putMembers"));
+    }
     let space = req_space(&inp)?;
     let mut members = Vec::new();
     for m in req_array(&inp, "members")? {
@@ -410,6 +431,9 @@ async fn put_members(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>
 /// left alone. PolicyMismatch outside a memberspace.
 async fn remove_members(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J>) -> XResult<StatusCode> {
     spaces(&app)?;
+    if creds.group().is_some() {
+        return Err(crate::groups::not_as_group("removeMembers"));
+    }
     let space = req_space(&inp)?;
     let mut members = Vec::new();
     for d in req_array(&inp, "dids")? {
@@ -440,6 +464,9 @@ struct ListMembersQ {
 /// one listed.
 async fn list_members(State(app): AppState, Auth(creds): Auth, Query(q): Query<ListMembersQ>) -> XResult<Json<J>> {
     spaces(&app)?;
+    if creds.group().is_some() {
+        return Err(crate::groups::not_as_group("listMembers"));
+    }
     let space = Space::parse(&q.space)?;
     let limit = super::extract::limit_param(q.limit, 100, 1, 1000)?;
     super::authn::check_space_read_account(&creds)?;

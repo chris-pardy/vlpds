@@ -49,6 +49,49 @@ pub fn refuse_credentials(a: &Account) -> Result<(), XrpcError> {
     }
 }
 
+/// Who acts in a group's OAuth session, and what their roles let them do
+/// as the group, from one snapshot of the group's records at the request
+/// (`xrpc::authn::Credentials::OAuth::group`). Losing a role takes effect
+/// at the next request; a write re-reads them under the generation guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupActor {
+    /// The member the session acts for.
+    pub member: String,
+    /// Their roles' permissions now (empty once they are no longer a member).
+    pub held: perms::Held,
+    /// The group's generation at the snapshot.
+    pub gen: u64,
+}
+
+/// The refusal of what a member's roles don't allow as the group.
+pub fn roles_refused() -> XrpcError {
+    XrpcError {
+        status: axum::http::StatusCode::FORBIDDEN,
+        error: "Forbidden".into(),
+        message: "Your roles in the group do not allow this operation".into(),
+    }
+}
+
+/// A [`check::CheckErr`] as the XRPC error it is.
+pub fn check_error(e: check::CheckErr) -> XrpcError {
+    XrpcError {
+        status: axum::http::StatusCode::from_u16(e.status).unwrap_or(axum::http::StatusCode::BAD_REQUEST),
+        error: e.error.into(),
+        message: e.message,
+    }
+}
+
+/// A [`model::PolicyErr`] (always 400) as an XRPC error.
+pub fn policy_error(e: model::PolicyErr) -> XrpcError {
+    XrpcError::bad(e.error, e.message)
+}
+
+/// A method a group's session may not use: its records change one checked
+/// write at a time, and its spaces have no member lists of their own.
+pub fn not_as_group(method: &str) -> XrpcError {
+    XrpcError::bad("InvalidRequest", format!("{method} is not available acting as a group"))
+}
+
 /// The refusal of an `org.atgrp.*` method without `--groups`.
 pub fn off() -> XrpcError {
     XrpcError {

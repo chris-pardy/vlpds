@@ -1104,6 +1104,8 @@ async fn proxy_request_admitted(app: &App, req: Request, slot: &mut Option<InFli
     let (parts, body) = req.into_parts();
     let creds = super::authn::authenticate(app, &parts).await?;
     let did = user_did(&creds)?;
+    // the group's name, on a service that can't see what it's used for
+    creds.refuse_group()?;
 
     let target = match default {
         Some(t) => t,
@@ -1156,6 +1158,7 @@ async fn prefs_target<'a>(
     lxm: &str,
 ) -> XResult<Option<Target<'a>>> {
     let local = local_prefs_aud(app);
+    creds.refuse_group()?;
     let aud = match proxy_header(headers)? {
         Some(h) => h.to_string(),
         None => local.clone(),
@@ -1346,6 +1349,7 @@ async fn create_report(
     body: AxBytes,
 ) -> XResult<Response> {
     let did = user_did(&creds)?.to_string();
+    creds.refuse_group()?;
     let aud = match proxy_header(&headers)? {
         Some(h) => h.to_string(),
         None => default_target(&app, CREATE_REPORT)?.ok_or_else(|| no_service(CREATE_REPORT))?.scope_aud(),
