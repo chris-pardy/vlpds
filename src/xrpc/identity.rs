@@ -830,6 +830,12 @@ async fn get_plc_audit_log(State(app): AppState, Query(q): Query<DidQ>) -> XResu
 /// Deactivated and taken-down accounts too.
 async fn request_plc_operation_signature(State(app): AppState, Auth(creds): Auth) -> XResult<StatusCode> {
     plc_service(&app)?;
+    if creds.group().is_some() {
+        // a group has no email: its mover signs without a code
+        let lxm = "com.atproto.identity.requestPlcOperationSignature";
+        super::groups_admin::may_move(&app, &creds, lxm, &app.jwt.service_did).await?;
+        return Ok(StatusCode::OK);
+    }
     let did = plc_signer(&creds)?;
     {
         use crate::ratelimit::*;
@@ -860,12 +866,24 @@ struct SignPlcIn {
 /// (migration out) or to submitPlcOperation here.
 async fn sign_plc_operation(State(app): AppState, Auth(creds): Auth, Json(inp): Json<SignPlcIn>) -> XResult<Json<J>> {
     let plc = plc_service(&app)?.clone();
-    let did = plc_signer(&creds)?;
-    let token =
-        inp.token.as_deref().filter(|t| !t.is_empty()).ok_or_else(|| {
+    // a group (no email) moving out: a member holding authManageAdmin and
+    // the whole repo, acting as it (groups_admin::may_move), signs without
+    // a code
+    let group = creds.group().is_some();
+    let did = match group {
+        true => {
+            let lxm = "com.atproto.identity.signPlcOperation";
+            super::groups_admin::may_move(&app, &creds, lxm, &app.jwt.service_did).await?;
+            creds.user_did()?.to_string()
+        }
+        false => plc_signer(&creds)?,
+    };
+    if !group {
+        let token = inp.token.as_deref().filter(|t| !t.is_empty()).ok_or_else(|| {
             XrpcError::bad("InvalidRequest", "email confirmation token required to sign PLC operations")
         })?;
-    super::server::assert_email_token(&app, &did, "plc_operation", token).await?;
+        super::server::assert_email_token(&app, &did, "plc_operation", token).await?;
+    }
     if !did.starts_with("did:plc:") {
         return Err(XrpcError::bad("InvalidRequest", format!("not a did:plc: {did}")));
     }

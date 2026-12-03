@@ -78,6 +78,7 @@ mod group_gen;
 mod groups;
 mod groups_acting;
 mod groups_join;
+mod groups_lifecycle;
 mod groups_mod;
 mod ha_auth;
 mod ha_liveness;

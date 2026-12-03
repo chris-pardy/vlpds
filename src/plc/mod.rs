@@ -1110,6 +1110,39 @@ impl Plc {
         .await
     }
 
+    /// Sets the rotation keys of `did` that this server and its operator
+    /// don't hold (a group's recovery keys, `--groups`): `change` gets them
+    /// in rank order and answers them changed (None: nothing to do). They
+    /// rank ahead of the operator's keys, which keep their order. Refused
+    /// once the DID lists none of this server's keys.
+    pub async fn set_foreign_rotation_keys(
+        &self,
+        did: &str,
+        change: impl Fn(&[String]) -> Result<Option<Vec<String>>, PlcError>,
+    ) -> Result<bool, PlcError> {
+        self.update(did, "foreign_rotation_keys", |last| {
+            let before = rotation_keys(not_tombstone(last)?);
+            if !before.iter().any(|k| self.is_server_key(k)) {
+                return Err(invalid("this server no longer holds a rotation key for the DID"));
+            }
+            let (ours, theirs): (Vec<String>, Vec<String>) = before.into_iter().partition(|k| self.is_operator_key(k));
+            let Some(mut after) = change(&theirs)? else { return Ok(None) };
+            if let Some(k) = after.iter().find(|k| !valid_did_key(k) || self.is_operator_key(k)) {
+                return Err(invalid(format!("not a key to hold for the DID: {k}")));
+            }
+            after.extend(ours);
+            if after.len() > MAX_ROTATION_ENTRIES {
+                return Err(invalid(format!("Too many rotation keys (max {MAX_ROTATION_ENTRIES})")));
+            }
+            self.update_op(last, |m| {
+                m.insert("rotationKeys".into(), json!(after));
+                Ok(())
+            })
+            .map(Some)
+        })
+        .await
+    }
+
     /// `ensureLastOp`.
     pub async fn last_op(&self, did: &str) -> Result<J, PlcError> {
         let last = self.client.last_op(did).await?;
