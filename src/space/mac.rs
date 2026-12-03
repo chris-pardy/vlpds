@@ -156,13 +156,7 @@ pub fn encapsulate(author_kem_key: &str) -> Result<(String, [u8; 32]), MacError>
 
 /// The did:key of a DID document's `#atproto_kem` verification method.
 pub fn kem_key_of(doc: &serde_json::Value) -> Option<String> {
-    let did = doc.get("id").and_then(|v| v.as_str()).unwrap_or("");
-    let full = format!("{did}#atproto_kem");
-    doc.get("verificationMethod")?.as_array()?.iter().find_map(|m| {
-        let id = m.get("id")?.as_str()?;
-        (id == "#atproto_kem" || id == full)
-            .then(|| m.get("publicKeyMultibase")?.as_str().map(|k| format!("did:key:{k}")))?
-    })
+    crate::plc::method_key(doc, crate::plc::KEM_METHOD).map(|k| format!("did:key:{k}"))
 }
 
 /// A syncer's `Accept-Signature`, asking for `profile`'s MAC keyed by the

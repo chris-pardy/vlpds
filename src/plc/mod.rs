@@ -446,6 +446,47 @@ fn op_to_data(did: &str, op: &J) -> Option<J> {
     }))
 }
 
+/// The key of `doc`'s verification method `#{fragment}` (`#atproto`,
+/// `#atproto_kem`, ...) as Multikey multibase (`z` + base58btc of the
+/// multicodec key), whichever form the document uses: `Multikey`, or the
+/// legacy `EcdsaSecp256k1VerificationKey2019` /
+/// `EcdsaSecp256r1VerificationKey2019`, whose `publicKeyMultibase` is the
+/// bare (usually uncompressed) point with no multicodec prefix, which the
+/// atproto cryptography spec says parsers should still take (older
+/// did-method-plc servers, such as the reference dev-env's, and some
+/// did:web documents serve it).
+pub fn method_key(doc: &J, fragment: &str) -> Option<String> {
+    let did = doc.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let (short, full) = (format!("#{fragment}"), format!("{did}#{fragment}"));
+    let m = doc
+        .get("verificationMethod")?
+        .as_array()?
+        .iter()
+        .find(|m| m.get("id").and_then(|i| i.as_str()).is_some_and(|id| id == short || id == full))?;
+    let mb = m.get("publicKeyMultibase")?.as_str()?;
+    let prefix: [u8; 2] = match m.get("type").and_then(|t| t.as_str()) {
+        Some("EcdsaSecp256k1VerificationKey2019") => [0xe7, 0x01],
+        Some("EcdsaSecp256r1VerificationKey2019") => [0x80, 0x24],
+        _ => return Some(mb.to_string()),
+    };
+    let raw = bs58::decode(mb.strip_prefix('z')?).into_vec().ok()?;
+    // already multicodec-prefixed: some writers use the legacy type name
+    // with a Multikey value
+    if raw.starts_with(&prefix) {
+        return Some(mb.to_string());
+    }
+    let point = match prefix {
+        [0xe7, 0x01] => secp256k1::PublicKey::from_slice(&raw).ok()?.serialize().to_vec(),
+        _ => {
+            use p256::elliptic_curve::sec1::ToSec1Point;
+            p256::PublicKey::from_sec1_bytes(&raw).ok()?.to_sec1_point(true).as_bytes().to_vec()
+        }
+    };
+    let mut out = prefix.to_vec();
+    out.extend_from_slice(&point);
+    Some(format!("z{}", bs58::encode(out).into_string()))
+}
+
 /// `formatDidDoc`.
 pub fn format_did_doc(data: &J) -> J {
     let did = data["did"].as_str().unwrap_or("");
@@ -1263,6 +1304,39 @@ fn not_tombstone(last: &J) -> Result<&J, PlcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `method_key` reads Multikey documents as written, and the legacy
+    /// 2019 key types (uncompressed point, no multicodec; as the
+    /// reference dev-env's did-method-plc 0.0.1 serves them) as the same
+    /// Multikey.
+    #[test]
+    fn method_key_reads_legacy_key_types() {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let k1 = Keypair::generate();
+        let p = <p256::SecretKey as p256::elliptic_curve::Generate>::generate().public_key();
+        let mut mk = vec![0x80, 0x24];
+        mk.extend_from_slice(p.to_sec1_point(true).as_bytes());
+        let p_multikey = format!("z{}", bs58::encode(mk).into_string());
+        let k1_uncompressed = secp256k1::PublicKey::from_slice(&k1.public_key_sec1()).unwrap().serialize_uncompressed();
+        let legacy = json!({
+            "id": "did:plc:abc",
+            "verificationMethod": [
+                {"id": "#atproto", "type": "EcdsaSecp256k1VerificationKey2019",
+                 "publicKeyMultibase": format!("z{}", bs58::encode(k1_uncompressed).into_string())},
+                {"id": "#atproto_kem", "type": "EcdsaSecp256r1VerificationKey2019",
+                 "publicKeyMultibase": format!("z{}", bs58::encode(p.to_sec1_point(false).as_bytes()).into_string())},
+            ],
+        });
+        assert_eq!(method_key(&legacy, "atproto"), Some(k1.public_multibase()));
+        assert_eq!(method_key(&legacy, KEM_METHOD), Some(p_multikey.clone()));
+        let modern = format_did_doc(&json!({
+            "did": "did:plc:abc",
+            "verificationMethods": {"atproto": k1.did_key(), "atproto_kem": format!("did:key:{p_multikey}")},
+        }));
+        assert_eq!(method_key(&modern, "atproto"), Some(k1.public_multibase()));
+        assert_eq!(method_key(&modern, KEM_METHOD), Some(p_multikey));
+        assert_eq!(method_key(&modern, "atproto_label"), None);
+    }
 
     /// did-method-plc's interop audit logs (copied from
     /// github.com/did-method-plc/did-method-plc interop_tests/, whose

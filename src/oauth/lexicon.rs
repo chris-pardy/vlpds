@@ -220,7 +220,7 @@ async fn fetch_record(app: &App, did: &str, nsid: &str) -> Result<J, String> {
     let doc = app.did_resolver.resolve(did).await.map_err(|e| e.to_string())?;
     let pds = vlatproto::did_resolver::service_endpoint(&doc, "atproto_pds")
         .ok_or("No atproto PDS service endpoint in DID document")?;
-    let key = vlatproto::did_resolver::signing_key_multibase(&doc).ok_or("No atproto signing key in DID document")?;
+    let key = crate::plc::method_key(&doc, "atproto").ok_or("No atproto signing key in DID document")?;
     let url = format!(
         "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={}&rkey={}",
         pds.trim_end_matches('/'),
