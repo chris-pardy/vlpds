@@ -1,0 +1,1007 @@
+import { useState, type FormEvent } from 'react'
+import { Confirm, DomainAffix, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
+import { domainOf } from '../../lib/domains'
+import { fmtTime, short } from '../../lib/format'
+import {
+  assigns,
+  expiryIn,
+  inviteKey,
+  JOIN_POLICIES,
+  joinPolicyLabel,
+  permissionLabel,
+  roleName,
+  splitPermissions,
+  validRoleId,
+  who,
+  type Group,
+  type Invite,
+  type JoinPolicy,
+  type JoinRequest,
+  type Member,
+  type MyGroup,
+  type PermissionSet,
+  type Role,
+} from '../../lib/groups'
+import { useAction, useLoad } from '../../lib/hooks'
+import { Link, navigate } from '../../lib/router'
+import { acall, call } from '../../lib/xrpc'
+
+// Atmosphere Groups (--groups): the groups the active account belongs to on this server, its
+// invites, and each group's page, where members run the group as far as their roles allow.
+// Every change is made by the server as the signed-in member, never with more than their roles.
+
+const base = '/account/groups'
+const groupPath = (did: string) => `${base}/${encodeURIComponent(did)}`
+
+/** Whether this server hosts groups (describeServer's vlpds.groups). */
+export async function serverRunsGroups(): Promise<boolean> {
+  try {
+    return (await call('com.atproto.server.describeServer'))?.vlpds?.groups === true
+  } catch {
+    return false
+  }
+}
+
+function RolePills({ ids, roles }: { ids: string[]; roles?: Role[] }) {
+  if (ids.length === 0) return <span className="muted">none</span>
+  return (
+    <span className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
+      {ids.map((id) => (
+        <span key={id} className={`pill${roles?.find((r) => r.id === id)?.admin ? ' accent' : ''}`} title={id}>
+          {roleName(roles, id)}
+        </span>
+      ))}
+    </span>
+  )
+}
+
+function Person({ p }: { p: { did?: string; member?: string; invitee?: string; handle?: string | null } }) {
+  const did = p.did ?? p.member ?? p.invitee ?? ''
+  return (
+    <>
+      <b>{p.handle ? `@${p.handle}` : short(did, 12)}</b>
+      <div className="mono small muted">{did}</div>
+    </>
+  )
+}
+
+// ---------------------------------------------------------------- the list
+
+export function GroupsHome() {
+  const list = useLoad<{ groups: MyGroup[] }>(() => acall('vlpds.groups.listMyGroups'), [])
+  const groups = list.data?.groups ?? []
+  return (
+    <>
+      <PageHead
+        title="Groups"
+        desc={`Groups you belong to on ${location.hostname}. A group is an account of its own, with no password: its members run it, each as far as their roles allow.`}
+      />
+      <Inbox />
+      <Panel title="Your groups" id="groups" flush={groups.length > 0}>
+        <ErrorNotice error={list.error} />
+        {list.loading && !list.data ? (
+          <Loading />
+        ) : groups.length === 0 ? (
+          <Empty title="No groups yet">Make one below, or find one to join.</Empty>
+        ) : (
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Group</th>
+                  <th>Your roles</th>
+                  <th className="hide-sm">Joining</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {groups.map((g) => (
+                  <tr key={g.did} className="link" onClick={() => navigate(groupPath(g.did))}>
+                    <td className="break">
+                      <Link to={groupPath(g.did)} onClick={(e) => e.stopPropagation()}>
+                        <b>{g.displayName}</b>
+                      </Link>
+                      <div className="small muted">
+                        @{g.handle}
+                        {!g.public && ' · private'}
+                      </div>
+                    </td>
+                    <td>
+                      <RolePills ids={g.roles} />
+                    </td>
+                    <td className="hide-sm nowrap">{joinPolicyLabel(g.joinPolicy)}</td>
+                    <td className="num">
+                      <Link className="btn sm" to={groupPath(g.did)} onClick={(e) => e.stopPropagation()}>
+                        {g.canManage ? 'Manage' : 'Open'}
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="small muted panel-foot">Only groups hosted on {location.hostname} are listed. Groups on other servers aren't shown here yet.</p>
+      </Panel>
+      <FindGroup />
+      <NewGroup onMade={(did) => navigate(groupPath(did))} />
+    </>
+  )
+}
+
+/** Invites to the active account from groups here, and its inbox, where groups elsewhere deliver theirs. */
+function Inbox() {
+  const d = useLoad<{ inbox: { space: string; exists: boolean }; invites: Invite[] }>(() => acall('vlpds.groups.listMyInvites'), [])
+  const make = useAction(async () => {
+    await acall('vlpds.groups.createInbox', { body: {} })
+    d.reload()
+  })
+  const accept = useAction(async (i: Invite) => {
+    await acall('vlpds.groups.join', { body: { group: i.group!.did, invite: i.uri } })
+    navigate(groupPath(i.group!.did))
+  })
+  const invites = d.data?.invites ?? []
+  if (!d.data) return d.error ? <ErrorNotice error={d.error} /> : null
+  if (invites.length === 0 && d.data.inbox.exists) return null
+  return (
+    <Panel title="Invites" id="group-invites" flush={invites.length > 0} desc={invites.length > 0 ? `${invites.length} waiting` : undefined}>
+      <ErrorNotice error={accept.error || make.error} />
+      {invites.length > 0 && (
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Group</th>
+                <th className="hide-sm">Invited</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {invites.map((i) => (
+                <tr key={i.uri}>
+                  <td className="break">
+                    <Link to={groupPath(i.group!.did)}>
+                      <b>{i.group!.displayName}</b>
+                    </Link>
+                    <div className="small muted">@{i.group!.handle}</div>
+                    {i.message && <div className="small">“{i.message}”</div>}
+                  </td>
+                  <td className="hide-sm nowrap">
+                    {fmtTime(i.createdAt)}
+                    {i.expiresAt && <div className="small muted">until {fmtTime(i.expiresAt)}</div>}
+                  </td>
+                  <td className="num">
+                    <button type="button" className="btn sm primary" disabled={accept.busy} onClick={() => accept.run(i)}>
+                      {accept.busy && <Spinner />}
+                      Accept
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {!d.data.inbox.exists && (
+        <div className={invites.length > 0 ? 'panel-foot' : undefined}>
+          <p className="small">
+            You have no inbox for group invites yet. Groups on this server can invite you without one, but groups on other servers deliver their invites to
+            your inbox: a space only you read, where any group can leave an invite and read back only its own.
+          </p>
+          <div className="row end">
+            <button type="button" className="btn" disabled={make.busy} onClick={() => make.run()}>
+              {make.busy && <Spinner />}
+              Create inbox
+            </button>
+          </div>
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+function FindGroup() {
+  const [q, setQ] = useState('')
+  const find = useAction(async () => {
+    const v = q.trim().replace(/^@/, '')
+    const did = v.startsWith('did:') ? v : (await call('com.atproto.identity.resolveHandle', { params: { handle: v.toLowerCase() } })).did
+    navigate(groupPath(did))
+  })
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    void find.run()
+  }
+  return (
+    <Panel title="Find a group" id="find-group">
+      <ErrorNotice error={find.error} />
+      <form onSubmit={submit} className="inline-form">
+        <Field label="Group handle or DID">
+          <input type="text" value={q} onChange={(e) => setQ(e.target.value)} placeholder="gardeners.example.com" autoCapitalize="none" spellCheck={false} required />
+        </Field>
+        <button className="btn" disabled={find.busy}>
+          {find.busy && <Spinner />}
+          Open
+        </button>
+      </form>
+    </Panel>
+  )
+}
+
+function NewGroup({ onMade }: { onMade: (did: string) => void }) {
+  const d = useLoad<{ availableUserDomains: string[] }>(() => call('com.atproto.server.describeServer'), [])
+  const domains = d.data?.availableUserDomains ?? []
+  const [handle, setHandle] = useState('')
+  const [picked, setPicked] = useState<string>()
+  const [name, setName] = useState('')
+  const [desc, setDesc] = useState('')
+  const [policy, setPolicy] = useState<JoinPolicy>('approval')
+  const [isPublic, setPublic] = useState(true)
+  const domain = picked ?? domains[0] ?? ''
+  const label = handle.trim().replace(/^@/, '').toLowerCase()
+  const under = domainOf(label, domains)
+  const create = useAction(async () => {
+    const r = await acall('vlpds.groups.createGroup', {
+      body: {
+        handle: under || !domain ? label : `${label}${domain}`,
+        displayName: name.trim() || undefined,
+        description: desc.trim() || undefined,
+        joinPolicy: policy,
+        publicRead: isPublic,
+      },
+    })
+    onMade(r.did)
+  })
+  const submit = (e: FormEvent) => {
+    e.preventDefault()
+    void create.run()
+  }
+  return (
+    <Panel title="New group" id="new-group" desc="You'll be its first admin. The group gets its own handle; it has no password or email, and acts only through its members.">
+      <ErrorNotice error={create.error} />
+      <form onSubmit={submit} className="stack">
+        <Field label="Handle">
+          <span className="affix">
+            <input
+              type="text"
+              value={handle}
+              onChange={(e) => {
+                setHandle(e.target.value)
+                const u = domainOf(e.target.value.trim().replace(/^@/, '').toLowerCase(), domains)
+                if (u) setPicked(u)
+              }}
+              autoCapitalize="none"
+              autoComplete="off"
+              spellCheck={false}
+              minLength={3}
+              required
+            />
+            <DomainAffix
+              domains={domains}
+              value={domain}
+              onChange={(x) => {
+                setPicked(x)
+                if (under) setHandle(label.slice(0, -under.length))
+              }}
+            />
+          </span>
+        </Field>
+        <Field label="Display name" hint="Optional; the handle's first part if you leave it empty.">
+          <input type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} />
+        </Field>
+        <Field label="Description" hint="Optional.">
+          <textarea rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} />
+        </Field>
+        <Field label="Joining" hint={JOIN_POLICIES.find((p) => p.value === policy)?.hint}>
+          <select value={policy} onChange={(e) => setPolicy(e.target.value as JoinPolicy)}>
+            {JOIN_POLICIES.map((p) => (
+              <option key={p.value} value={p.value}>
+                {p.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <label className="check">
+          <input type="checkbox" checked={isPublic} onChange={(e) => setPublic(e.target.checked)} />
+          <span>
+            Public
+            <span className="small muted" style={{ display: 'block' }}>
+              Anyone can read its name, description and how to join, and apps can find it. Unticked, only members can.
+            </span>
+          </span>
+        </label>
+        <div className="row end">
+          <button className="btn primary" disabled={create.busy}>
+            {create.busy && <Spinner />}
+            Create group
+          </button>
+        </div>
+      </form>
+    </Panel>
+  )
+}
+
+// ---------------------------------------------------------------- one group
+
+export function GroupPage({ did }: { did: string }) {
+  const g = useLoad<Group>(() => acall('vlpds.groups.getGroup', { params: { group: did } }), [did])
+  const head = (title: string, desc?: string) => <PageHead title={title} desc={desc} crumbs={[{ to: base, label: 'Groups' }]} />
+  if (!g.data)
+    return (
+      <>
+        {head('Group')}
+        {g.error ? <ErrorNotice error={g.error} /> : <Loading />}
+      </>
+    )
+  const d = g.data
+  const desc = [`@${d.handle}`, d.public ? 'public' : 'private', d.joinPolicy && joinPolicyLabel(d.joinPolicy).toLowerCase()].filter(Boolean).join(' · ')
+  return (
+    <>
+      {head(d.displayName ?? `@${d.handle}`, desc)}
+      <ErrorNotice error={g.error} />
+      {d.description && (
+        <Panel>
+          <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{d.description}</p>
+        </Panel>
+      )}
+      {d.member ? <You g={d} /> : <Join g={d} reload={g.reload} />}
+      {d.members && <Members g={d} reload={g.reload} />}
+      {d.can.requests && <Requests g={d} reload={g.reload} />}
+      {d.can.invite && <Invites g={d} />}
+      {d.roles && <Roles g={d} reload={g.reload} />}
+      {(d.can.about || d.can.config) && <Settings g={d} reload={g.reload} />}
+    </>
+  )
+}
+
+/** For someone not in the group: join, ask to, take up an invite, or withdraw a request. */
+function Join({ g, reload }: { g: Group; reload: () => void }) {
+  const [message, setMessage] = useState('')
+  const [outcome, setOutcome] = useState<string>()
+  const join = useAction(async () => {
+    const r = await acall('vlpds.groups.join', { body: { group: g.did, invite: g.invites[0], message: message.trim() || undefined } })
+    setOutcome(r.status === 'pending' ? 'Your request is in. Members who manage members will see it.' : undefined)
+    reload()
+  })
+  const cancel = useAction(async () => {
+    await acall('vlpds.groups.cancelJoinRequest', { body: { group: g.did } })
+    setOutcome(undefined)
+    reload()
+  })
+  if (g.request)
+    return (
+      <Panel title="Your request to join" id="group-join">
+        {outcome && <Notice kind="ok">{outcome}</Notice>}
+        <ErrorNotice error={cancel.error} />
+        <p>
+          Sent {fmtTime(g.request.createdAt)}. The group hasn't answered yet.
+          {g.request.message && <span className="muted"> Your message: “{g.request.message}”</span>}
+        </p>
+        <div className="row end">
+          <button type="button" className="btn" disabled={cancel.busy} onClick={() => cancel.run()}>
+            {cancel.busy && <Spinner />}
+            Withdraw request
+          </button>
+        </div>
+      </Panel>
+    )
+  const invited = g.invites.length > 0
+  const policy = g.joinPolicy
+  return (
+    <Panel title={invited ? "You're invited" : 'Join this group'} id="group-join">
+      <ErrorNotice error={join.error} />
+      {invited ? (
+        <p>This group has invited you. Accepting makes you a member with its default roles.</p>
+      ) : policy === 'invite' ? (
+        <p>This group is invite only. A member who manages members can invite you.</p>
+      ) : policy === 'open' ? (
+        <p>Anyone can join this group.</p>
+      ) : policy === 'approval' ? (
+        <p>Ask to join: members who manage members will see your request and can let you in.</p>
+      ) : (
+        <p>This group is private: only its members can read about it. You can still ask to join.</p>
+      )}
+      {!invited && policy !== 'invite' && policy !== 'open' && (
+        <Field label="Message" hint="Optional, for whoever reads your request.">
+          <textarea rows={2} value={message} onChange={(e) => setMessage(e.target.value)} maxLength={2000} />
+        </Field>
+      )}
+      {(invited || policy !== 'invite') && (
+        <div className="row end">
+          <button type="button" className="btn primary" disabled={join.busy} onClick={() => join.run()}>
+            {join.busy && <Spinner />}
+            {invited ? 'Accept invite' : policy === 'open' ? 'Join' : 'Ask to join'}
+          </button>
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+function You({ g }: { g: Group }) {
+  const [open, setOpen] = useState(false)
+  const leave = useAction(async () => {
+    await acall('vlpds.groups.leave', { body: { group: g.did } })
+    setOpen(false)
+    navigate(base)
+  })
+  return (
+    <Panel title="Your membership" id="group-you">
+      <dl className="dl" style={{ marginBottom: 14 }}>
+        <dt>Your roles</dt>
+        <dd>
+          <RolePills ids={g.member!.roles} roles={g.roles} />
+        </dd>
+        <dt>Member since</dt>
+        <dd>{fmtTime(g.member!.createdAt)}</dd>
+      </dl>
+      <div className="row end">
+        <button type="button" className="btn danger" onClick={() => setOpen(true)}>
+          Leave group
+        </button>
+      </div>
+      <Confirm open={open} title="Leave this group?" action="Leave" danger busy={leave.busy} onConfirm={() => leave.run()} onClose={() => setOpen(false)}>
+        <ErrorNotice error={leave.error} />
+        You'll lose your roles in {g.displayName ?? `@${g.handle}`}, and apps signed in to the group for you stop working. Joining again{' '}
+        {g.joinPolicy === 'open' ? 'is open to anyone' : g.joinPolicy === 'invite' ? 'takes a new invite' : 'takes a new request'}.
+      </Confirm>
+    </Panel>
+  )
+}
+
+function Members({ g, reload }: { g: Group; reload: () => void }) {
+  const members = g.members ?? []
+  const [editing, setEditing] = useState<string>()
+  const [removing, setRemoving] = useState<Member>()
+  const remove = useAction(async (m: Member) => {
+    await acall('vlpds.groups.removeMember', { body: { group: g.did, member: m.did } })
+    setRemoving(undefined)
+    reload()
+  })
+  const editable = g.can.members || g.can.removeMembers
+  return (
+    <Panel title="Members" desc={`${members.length} ${members.length === 1 ? 'member' : 'members'}`} flush id="group-members">
+      {members.length === 0 ? (
+        <Empty title="No members" />
+      ) : (
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Member</th>
+                <th>Roles</th>
+                <th className="hide-sm">Joined</th>
+                {editable && (
+                  <th>
+                    <span className="sr-only">Change</span>
+                  </th>
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {members.map((m) => [
+                <tr key={m.did}>
+                  <td className="break">
+                    <Person p={m} />
+                  </td>
+                  <td>
+                    <RolePills ids={m.roles} roles={g.roles} />
+                  </td>
+                  <td className="hide-sm nowrap">{fmtTime(m.createdAt)}</td>
+                  {editable && (
+                    <td className="num nowrap">
+                      {g.can.members && (
+                        <button type="button" className="btn sm" onClick={() => setEditing(editing === m.did ? undefined : m.did)} aria-expanded={editing === m.did}>
+                          Roles
+                        </button>
+                      )}{' '}
+                      {g.can.removeMembers && (
+                        <button type="button" className="btn sm danger" onClick={() => setRemoving(m)}>
+                          Remove
+                        </button>
+                      )}
+                    </td>
+                  )}
+                </tr>,
+                editing === m.did && (
+                  <tr key={`${m.did}#roles`}>
+                    <td colSpan={4}>
+                      <MemberRoles
+                        g={g}
+                        m={m}
+                        onDone={() => {
+                          setEditing(undefined)
+                          reload()
+                        }}
+                      />
+                    </td>
+                  </tr>
+                ),
+              ])}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <Confirm
+        open={!!removing}
+        title="Remove this member?"
+        action="Remove"
+        danger
+        busy={remove.busy}
+        onConfirm={() => removing && remove.run(removing)}
+        onClose={() => setRemoving(undefined)}
+      >
+        <ErrorNotice error={remove.error} />
+        {removing && <b>{who(removing)}</b>} loses every role in the group, and apps signed in to the group for them stop working.
+      </Confirm>
+    </Panel>
+  )
+}
+
+/** Roles for one member: only the ones the signed-in member may assign can change. */
+function MemberRoles({ g, m, onDone }: { g: Group; m: Member; onDone: () => void }) {
+  const [roles, setRoles] = useState<string[]>(m.roles)
+  const save = useAction(async () => {
+    await acall('vlpds.groups.putMember', { body: { group: g.did, member: m.did, roles } })
+    onDone()
+  })
+  const toggle = (id: string, on: boolean) => setRoles((r) => (on ? [...r, id] : r.filter((x) => x !== id)))
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        void save.run()
+      }}
+    >
+      <ErrorNotice error={save.error} />
+      {(g.roles ?? []).map((r) => {
+        const can = assigns(g.can.assign, r.id)
+        return (
+          <label key={r.id} className="check" style={{ marginBottom: 8 }}>
+            <input type="checkbox" checked={roles.includes(r.id)} disabled={!can} onChange={(e) => toggle(r.id, e.target.checked)} />
+            <span>
+              {r.displayName || r.id} <span className="mono small muted">{r.id}</span>
+              {!can && <span className="small muted"> · your roles can't assign this one</span>}
+            </span>
+          </label>
+        )
+      })}
+      <div className="row end">
+        <button type="button" className="btn quiet" onClick={onDone}>
+          Cancel
+        </button>
+        <button className="btn primary" disabled={save.busy}>
+          {save.busy && <Spinner />}
+          Save roles
+        </button>
+      </div>
+    </form>
+  )
+}
+
+function Requests({ g, reload }: { g: Group; reload: () => void }) {
+  const list = useLoad<{ requests: JoinRequest[]; cursor?: string }>(() => acall('vlpds.groups.listJoinRequests', { params: { group: g.did, limit: 100 } }), [g.did])
+  const approve = useAction(async (r: JoinRequest) => {
+    await acall('vlpds.groups.putMember', { body: { group: g.did, member: r.member } })
+    list.reload()
+    reload()
+  })
+  const deny = useAction(async (r: JoinRequest) => {
+    await acall('vlpds.groups.denyJoinRequest', { body: { group: g.did, member: r.member } })
+    list.reload()
+  })
+  const reqs = list.data?.requests ?? []
+  const busy = approve.busy || deny.busy
+  return (
+    <Panel title="Requests to join" desc={list.data ? `${reqs.length}${list.data.cursor ? '+' : ''} waiting, newest first` : undefined} flush={reqs.length > 0} id="group-requests">
+      <ErrorNotice error={list.error || approve.error || deny.error} />
+      {list.loading && !list.data ? (
+        <Loading />
+      ) : reqs.length === 0 ? (
+        <Empty title="No requests">{g.joinPolicy === 'approval' ? 'New requests show up here.' : `Joining is ${joinPolicyLabel(g.joinPolicy).toLowerCase()}.`}</Empty>
+      ) : (
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Who</th>
+                <th className="hide-sm">Asked</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {reqs.map((r) => (
+                <tr key={r.member}>
+                  <td className="break">
+                    <Person p={r} />
+                    {r.message && <div className="small">“{r.message}”</div>}
+                  </td>
+                  <td className="hide-sm nowrap">{fmtTime(r.createdAt)}</td>
+                  <td className="num nowrap">
+                    <button type="button" className="btn sm primary" disabled={busy} onClick={() => approve.run(r)}>
+                      Approve
+                    </button>{' '}
+                    <button type="button" className="btn sm" disabled={busy} onClick={() => deny.run(r)}>
+                      Deny
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Panel>
+  )
+}
+
+const EXPIRY = [
+  { days: 0, label: 'Never' },
+  { days: 1, label: 'In a day' },
+  { days: 7, label: 'In a week' },
+  { days: 30, label: 'In 30 days' },
+]
+
+function Invites({ g }: { g: Group }) {
+  const list = useLoad<{ invites: Invite[] }>(() => acall('vlpds.groups.listInvites', { params: { group: g.did } }), [g.did])
+  const [invitee, setInvitee] = useState('')
+  const [message, setMessage] = useState('')
+  const [days, setDays] = useState(0)
+  const [sent, setSent] = useState<string>()
+  const send = useAction(async () => {
+    await acall('vlpds.groups.invite', {
+      body: { group: g.did, invitee: invitee.trim().replace(/^@/, ''), message: message.trim() || undefined, expiresAt: expiryIn(days) },
+    })
+    setSent(invitee.trim())
+    setInvitee('')
+    setMessage('')
+    list.reload()
+  })
+  const revoke = useAction(async (i: Invite) => {
+    await acall('vlpds.groups.revokeInvite', { body: { group: g.did, uri: i.uri } })
+    list.reload()
+  })
+  const invites = list.data?.invites ?? []
+  return (
+    <>
+      <Panel title="Invites" desc="An invite lets its recipient join whatever the joining rule. Revoke one to take it back." flush={invites.length > 0} id="group-invites-sent">
+        <ErrorNotice error={list.error || revoke.error} />
+        {list.loading && !list.data ? (
+          <Loading />
+        ) : invites.length === 0 ? (
+          <Empty title="No open invites" />
+        ) : (
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>To</th>
+                  <th className="hide-sm">Sent</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {invites.map((i) => (
+                  <tr key={i.uri}>
+                    <td className="break">
+                      <Person p={i} />
+                      {i.message && <div className="small">“{i.message}”</div>}
+                    </td>
+                    <td className="hide-sm nowrap">
+                      {fmtTime(i.createdAt)}
+                      {i.expiresAt && <div className={`small ${i.live ? 'muted' : ''}`}>{i.live ? `until ${fmtTime(i.expiresAt)}` : 'expired'}</div>}
+                    </td>
+                    <td className="num">
+                      <button type="button" className="btn sm danger" disabled={revoke.busy} onClick={() => revoke.run(i)} title={inviteKey(i.uri)}>
+                        Revoke
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      <Panel title="Invite someone" id="group-invite">
+        {sent && <Notice kind="ok">Invited {sent}.</Notice>}
+        <ErrorNotice error={send.error} />
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            setSent(undefined)
+            void send.run()
+          }}
+          className="stack"
+        >
+          <Field label="Handle or DID" hint="On this server or any other.">
+            <input type="text" value={invitee} onChange={(e) => setInvitee(e.target.value)} placeholder="alice.example.com" autoCapitalize="none" spellCheck={false} required />
+          </Field>
+          <Field label="Message" hint="Optional.">
+            <textarea rows={2} value={message} onChange={(e) => setMessage(e.target.value)} maxLength={2000} />
+          </Field>
+          <Field label="Expires">
+            <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
+              {EXPIRY.map((x) => (
+                <option key={x.days} value={x.days}>
+                  {x.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <div className="row end">
+            <button className="btn primary" disabled={send.busy}>
+              {send.busy && <Spinner />}
+              Send invite
+            </button>
+          </div>
+        </form>
+      </Panel>
+    </>
+  )
+}
+
+function Roles({ g, reload }: { g: Group; reload: () => void }) {
+  const roles = g.roles ?? []
+  const sets = g.permissionSets ?? []
+  const [editing, setEditing] = useState<Role | 'new'>()
+  return (
+    <Panel
+      title="Roles"
+      desc="What each role lets its members do as the group. Permissions inside one space are that space's own settings."
+      flush
+      id="group-roles"
+      actions={
+        g.can.roles &&
+        !editing && (
+          <button type="button" className="btn sm" onClick={() => setEditing('new')}>
+            New role
+          </button>
+        )
+      }
+    >
+      {editing && (
+        <div className="panel-foot">
+          <RoleEditor
+            g={g}
+            role={editing === 'new' ? undefined : editing}
+            sets={sets}
+            onDone={(changed) => {
+              setEditing(undefined)
+              if (changed) reload()
+            }}
+          />
+        </div>
+      )}
+      <div className="table-wrap">
+        <table className="data">
+          <thead>
+            <tr>
+              <th>Role</th>
+              <th>Permissions</th>
+              <th className="hide-sm">Can assign</th>
+              {g.can.roles && (
+                <th>
+                  <span className="sr-only">Edit</span>
+                </th>
+              )}
+            </tr>
+          </thead>
+          <tbody>
+            {roles.map((r) => (
+              <tr key={r.id}>
+                <td className="break">
+                  <b>{r.displayName || r.id}</b> {r.admin && <span className="pill accent">admin</span>} {r.default && <span className="pill">default</span>}
+                  <div className="mono small muted">{r.id}</div>
+                  {r.description && <div className="small muted">{r.description}</div>}
+                </td>
+                <td>
+                  {r.permissions.length === 0 ? (
+                    <span className="muted">none</span>
+                  ) : (
+                    <span className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
+                      {r.permissions.map((p) => (
+                        <span key={p} className="pill scope" title={p}>
+                          {permissionLabel(p, sets)}
+                        </span>
+                      ))}
+                    </span>
+                  )}
+                </td>
+                <td className="hide-sm">{r.canAssign.includes('*') ? 'every role' : r.canAssign.length ? r.canAssign.map((id) => roleName(roles, id)).join(', ') : '—'}</td>
+                {g.can.roles && (
+                  <td className="num">
+                    <button type="button" className="btn sm" disabled={!!editing} onClick={() => setEditing(r)}>
+                      Edit
+                    </button>
+                  </td>
+                )}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </Panel>
+  )
+}
+
+function RoleEditor({ g, role, sets, onDone }: { g: Group; role?: Role; sets: PermissionSet[]; onDone: (changed: boolean) => void }) {
+  const split = splitPermissions(role?.permissions ?? [], sets)
+  const [id, setId] = useState(role?.id ?? '')
+  const [name, setName] = useState(role?.displayName ?? '')
+  const [desc, setDesc] = useState(role?.description ?? '')
+  const [isDefault, setDefault] = useState(role?.default ?? false)
+  const [picked, setPicked] = useState<string[]>(split.picked)
+  const [other, setOther] = useState<string[]>(split.other)
+  const [canAssign, setCanAssign] = useState<string[]>(role?.canAssign ?? [])
+  const [deleting, setDeleting] = useState(false)
+  const save = useAction(async () => {
+    await acall('vlpds.groups.putRole', {
+      body: { group: g.did, id, displayName: name.trim() || undefined, description: desc.trim() || undefined, default: isDefault, permissions: [...picked, ...other], canAssign },
+    })
+    onDone(true)
+  })
+  const del = useAction(async () => {
+    await acall('vlpds.groups.deleteRole', { body: { group: g.did, id } })
+    setDeleting(false)
+    onDone(true)
+  })
+  const flip = (list: string[], set: (v: string[]) => void, v: string, on: boolean) => set(on ? [...list, v] : list.filter((x) => x !== v))
+  const idOk = validRoleId(id) && (role || !(g.roles ?? []).some((r) => r.id === id))
+  const every = canAssign.includes('*')
+  return (
+    <form
+      className="stack"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void save.run()
+      }}
+    >
+      <h3 className="sub-h">{role ? `Edit ${role.displayName || role.id}` : 'New role'}</h3>
+      <ErrorNotice error={save.error || del.error} />
+      {!role && (
+        <Field label="Role ID" hint="3 to 64 lowercase letters or dashes, e.g. moderator. It can't change later.">
+          <input type="text" className="mono" value={id} onChange={(e) => setId(e.target.value.toLowerCase())} autoCapitalize="none" spellCheck={false} required aria-invalid={(id !== '' && !idOk) || undefined} />
+        </Field>
+      )}
+      <Field label="Display name">
+        <input type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} />
+      </Field>
+      <Field label="Description">
+        <textarea rows={2} value={desc} onChange={(e) => setDesc(e.target.value)} />
+      </Field>
+      <fieldset className="stack" style={{ border: 0, padding: 0, margin: 0 }}>
+        <legend className="label">Permissions</legend>
+        {sets.map((s) => (
+          <label key={s.id} className="check">
+            <input type="checkbox" checked={picked.includes(s.id)} onChange={(e) => flip(picked, setPicked, s.id, e.target.checked)} />
+            <span>
+              {s.title}
+              <span className="small muted" style={{ display: 'block' }}>
+                {s.detail}
+              </span>
+            </span>
+          </label>
+        ))}
+        {other.length > 0 && (
+          <div>
+            <span className="small muted">Other permissions (kept unless you untick them):</span>
+            {split.other.map((p) => (
+              <label key={p} className="check" style={{ marginBottom: 4 }}>
+                <input type="checkbox" checked={other.includes(p)} onChange={(e) => flip(other, setOther, p, e.target.checked)} />
+                <span className="mono small break">{p}</span>
+              </label>
+            ))}
+          </div>
+        )}
+      </fieldset>
+      <fieldset className="stack" style={{ border: 0, padding: 0, margin: 0 }}>
+        <legend className="label">Can assign</legend>
+        <label className="check">
+          <input type="checkbox" checked={every} onChange={(e) => setCanAssign(e.target.checked ? ['*'] : [])} />
+          <span>Every role</span>
+        </label>
+        {!every &&
+          (g.roles ?? []).map((r) => (
+            <label key={r.id} className="check">
+              <input type="checkbox" checked={canAssign.includes(r.id)} onChange={(e) => flip(canAssign, setCanAssign, r.id, e.target.checked)} />
+              <span>
+                {r.displayName || r.id} <span className="mono small muted">{r.id}</span>
+              </span>
+            </label>
+          ))}
+      </fieldset>
+      <label className="check">
+        <input type="checkbox" checked={isDefault} onChange={(e) => setDefault(e.target.checked)} />
+        <span>
+          Given to new members
+          <span className="small muted" style={{ display: 'block' }}>
+            People who join, or whose request is approved, get this role.
+          </span>
+        </span>
+      </label>
+      <p className="small muted">You can only give a role permissions your own roles hold, and only change roles your roles can assign.</p>
+      <div className="row between">
+        {role ? (
+          <button type="button" className="btn danger" onClick={() => setDeleting(true)}>
+            Delete role
+          </button>
+        ) : (
+          <span />
+        )}
+        <span className="row">
+          <button type="button" className="btn quiet" onClick={() => onDone(false)}>
+            Cancel
+          </button>
+          <button className="btn primary" disabled={save.busy || !idOk}>
+            {save.busy && <Spinner />}
+            {role ? 'Save role' : 'Create role'}
+          </button>
+        </span>
+      </div>
+      <Confirm open={deleting} title="Delete this role?" action="Delete role" danger busy={del.busy} onConfirm={() => del.run()} onClose={() => setDeleting(false)}>
+        <ErrorNotice error={del.error} />
+        Members who hold <b>{role?.displayName || id}</b> lose what it lets them do. Their memberships still name it until someone changes their roles.
+      </Confirm>
+    </form>
+  )
+}
+
+function Settings({ g, reload }: { g: Group; reload: () => void }) {
+  const [name, setName] = useState(g.displayName ?? '')
+  const [desc, setDesc] = useState(g.description ?? '')
+  const [policy, setPolicy] = useState<JoinPolicy>(g.joinPolicy ?? 'approval')
+  const [saved, setSaved] = useState(false)
+  const save = useAction(async () => {
+    await acall('vlpds.groups.updateGroup', {
+      body: {
+        group: g.did,
+        ...(g.can.about ? { displayName: name.trim(), description: desc.trim() } : {}),
+        ...(g.can.config ? { joinPolicy: policy } : {}),
+      },
+    })
+    setSaved(true)
+    reload()
+  })
+  return (
+    <Panel title="About and joining" id="group-settings">
+      {saved && <Notice kind="ok">Saved.</Notice>}
+      <ErrorNotice error={save.error} />
+      <form
+        className="stack"
+        onSubmit={(e) => {
+          e.preventDefault()
+          setSaved(false)
+          void save.run()
+        }}
+      >
+        {g.can.about && (
+          <>
+            <Field label="Display name">
+              <input type="text" value={name} onChange={(e) => setName(e.target.value)} maxLength={64} required />
+            </Field>
+            <Field label="Description">
+              <textarea rows={3} value={desc} onChange={(e) => setDesc(e.target.value)} />
+            </Field>
+          </>
+        )}
+        {g.can.config && (
+          <Field label="Joining" hint={JOIN_POLICIES.find((p) => p.value === policy)?.hint}>
+            <select value={policy} onChange={(e) => setPolicy(e.target.value as JoinPolicy)}>
+              {JOIN_POLICIES.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <div className="row end">
+          <button className="btn primary" disabled={save.busy}>
+            {save.busy && <Spinner />}
+            Save
+          </button>
+        </div>
+      </form>
+    </Panel>
+  )
+}

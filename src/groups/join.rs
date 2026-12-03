@@ -441,6 +441,8 @@ pub async fn invite(
         Some(SpaceOutcome::Create { cid, .. }) => cid.to_string(),
         _ => return Err(XrpcError::internal("unexpected write result")),
     };
+    // so the invitee's account page finds it
+    crate::xrpc::groups_account::note_invite(app, group, invitee).await;
     Ok((invite_uri(group, invitee, &rkey), cid))
 }
 

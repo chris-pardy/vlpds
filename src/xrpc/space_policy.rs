@@ -207,13 +207,22 @@ async fn create_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
         return Ok(Json(json!({"space": space.uri})));
     }
     let policy = req_policy(&inp)?;
+    create_own_space(&app, &did, &space, policy).await?;
+    Ok(Json(json!({"space": space.uri})))
+}
+
+/// createSpace of `did`'s own `space` (not a group's) under `policy`,
+/// the caller's scope already checked: rate-limited and capped, a deleted
+/// space's leftovers swept first. Also the account page's inbox
+/// (`groups_account`).
+pub(super) async fn create_own_space(app: &App, did: &str, space: &Space, policy: Policy) -> XResult<()> {
     let row =
         SpaceRow { uri: space.uri.clone(), policy, created_at: vlatproto::events::now_rfc3339(), deleted_at: None };
-    let existing = space_row_opt(&app, &space).await?;
+    let existing = space_row_opt(app, space).await?;
     if existing.as_ref().is_none_or(|r| !r.live()) {
-        crate::ratelimit::check(&[&crate::ratelimit::SPACE_CREATE], &did, 1)?;
-        let (cap, _) = spaces(&app)?.account_caps();
-        if live_spaces(&app, &did, cap).await? >= cap {
+        crate::ratelimit::check(&[&crate::ratelimit::SPACE_CREATE], did, 1)?;
+        let (cap, _) = spaces(app)?.account_caps();
+        if live_spaces(app, did, cap).await? >= cap {
             return Err(XrpcError::bad(
                 "InvalidRequest",
                 format!("this account governs {cap} spaces; delete one first"),
@@ -223,10 +232,10 @@ async fn create_space(State(app): AppState, Auth(creds): Auth, Json(inp): Json<J
     if existing.is_some_and(|r| !r.live()) {
         // a deletion's sweep may have stopped part way: nothing of the old
         // space (members above all) may carry over
-        delete_space_rows(&app, &space).await?;
+        delete_space_rows(app, space).await?;
     }
-    submit_space(&app, &did, &space, SpaceOp::CreateSpace { row }).await?;
-    Ok(Json(json!({"space": space.uri})))
+    submit_space(app, did, space, SpaceOp::CreateSpace { row }).await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

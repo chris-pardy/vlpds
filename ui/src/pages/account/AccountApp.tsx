@@ -9,6 +9,7 @@ import { disconnect, finishCallback, holdsSession } from '../../lib/spaces'
 import { SpacesHome, SpaceView } from './Spaces'
 import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, passkeysHere, rpIdHere, type AssertionJson } from '../../lib/webauthn'
 import { Overview } from './Overview'
+import { GroupPage, GroupsHome, serverRunsGroups } from './Groups'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -24,6 +25,7 @@ const NAV = [
   { to: '/account/repo', label: 'Repository' },
   { to: '/account/blobs', label: 'Media' },
   { to: '/account/spaces', label: 'Spaces', spaces: true },
+  { to: '/account/groups', label: 'Groups', groups: true },
   { to: '/account/export', label: 'Export' },
   { to: '/account/preferences', label: 'Preferences' },
 ]
@@ -53,6 +55,7 @@ export function AccountApp({ path }: { path: string }) {
 function SignedIn({ p }: { p: string }) {
   const s = useSession()!
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
+  const groups = useLoad(serverRunsGroups, []).data
   let page: JSX.Element
   let m: Record<string, string> | null
   if (p === '/account' || p === '/account/signup') page = <Overview />
@@ -66,6 +69,10 @@ function SignedIn({ p }: { p: string }) {
   else if (p.startsWith('/account/spaces') && !spaces) page = <Notice kind="warn">This server doesn't run Spaces.</Notice>
   else if (p === '/account/spaces') page = <SpacesHome />
   else if ((m = match('/account/spaces/:authority/:type/:skey', p))) page = <SpaceView authority={m.authority} type={m.type} skey={m.skey} />
+  else if (p.startsWith('/account/groups') && groups === undefined) page = <Loading />
+  else if (p.startsWith('/account/groups') && !groups) page = <Notice kind="warn">This server doesn't host groups.</Notice>
+  else if (p === '/account/groups') page = <GroupsHome />
+  else if ((m = match('/account/groups/:did', p))) page = <GroupPage key={m.did} did={m.did} />
   else if (p === '/account/export') page = <Export />
   else if (p === '/account/preferences') page = <Preferences />
   else if (p === '/account/danger') page = <Danger />
@@ -86,7 +93,7 @@ function SignedIn({ p }: { p: string }) {
             <span className="mono">{s.did}</span>
           </div>
           <nav aria-label="Account">
-            {NAV.filter((n) => !n.spaces || spaces).map((n) => (
+            {NAV.filter((n) => (!n.spaces || spaces) && (!n.groups || groups)).map((n) => (
               <Link key={n.to} to={n.to} aria-current={current(n.to) ? 'page' : undefined}>
                 {n.label}
               </Link>

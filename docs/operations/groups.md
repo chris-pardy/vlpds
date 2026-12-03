@@ -383,6 +383,66 @@ the method in the session's scope (`transition:generic` covers them):
 Join requests, sessions and moderation state stay here, as the spec says
 private host state does. The new host must implement `org.atgrp.policy`.
 
+## The account page
+
+With `--groups`, the account page (`/account`) has a **Groups** screen for
+the account it's working as (the signed-in account, or one of its
+[characters](controlled-accounts.md)):
+
+- **Your groups.** The groups hosted on this server that the account
+  belongs to, with its roles in each. Groups hosted on other servers aren't
+  listed yet.
+- **Invites.** Invites from groups hosted here, each with an **Accept**
+  button, which is `requestJoin` with the invite. If the account has no
+  inbox yet, the screen offers to make one (the `org.atgrp.inbox/self`
+  memberspace with `publicWrite`, as above): groups here can invite without
+  it, groups elsewhere can't.
+- **Find a group** by handle or DID, and **New group**: a handle, display
+  name, description, join policy, and whether the group is public. The
+  account is its founder and first admin, as with `prompt=create`, and the
+  form is rate-limited as sign-ups are.
+- **A group's page.** Someone outside the group can join it, ask to, accept
+  an invite or withdraw a request. A member sees their roles, the members
+  and the roles, and can leave. What else shows depends on what their roles
+  hold: changing members' roles and removing members, answering join
+  requests, inviting by handle or DID and revoking invites, creating,
+  editing and deleting roles (display name, description, permissions picked
+  from the `org.atgrp.*` permission sets, which roles it can assign, and
+  whether new members get it), and editing the group's name, description
+  and join policy.
+
+The page is a session of the member, never of the group. Each change is
+made by the server as that member, through the same checks as a group
+session's writes: their roles as they stand at the write, the escalation
+and last-admin rules, and the follow-up. A refusal shows the server's
+error, such as `NotAssignable` or `LastConfigurer`.
+
+The page's methods (`vlpds.groups.*`) take the account's own full session.
+App passwords and OAuth tokens from other apps can't use them.
+
+| Method | What it does |
+|---|---|
+| `listMyGroups` | the account's groups here, with its roles and whether it can manage each |
+| `createGroup` (`handle`, `displayName?`, `description?`, `joinPolicy?`, `publicRead?`) | makes a group with the account as founder |
+| `getGroup` (`group`) | the group as the account may see it: its name and config if it's public or the account is a member, has asked to join or is invited; its roles and members if the account's roles read the members space; what the account's roles let it change |
+| `putMember`, `removeMember` (`group`, `member`, `roles?`) | writes or deletes a membership. Without `roles`, a new member gets the default roles, which approves a join request |
+| `putRole`, `deleteRole` (`group`, `id`, ...) | writes or deletes an `org.atgrp.role` |
+| `updateGroup` (`group`, `displayName?`, `description?`, `joinPolicy?`) | the group's `org.atgrp.about` (its other fields kept) and `org.atgrp.config`, in one batch |
+| `listJoinRequests`, `denyJoinRequest` | `org.atgrp.listJoinRequests` and `denyJoinRequest` as the member |
+| `listInvites`, `invite` (`invitee`: handle or DID), `revokeInvite` (`uri`) | the group's invites |
+| `join`, `cancelJoinRequest`, `leave` (`group`) | `requestJoin`, `cancelJoinRequest` and `leaveGroup` for the account |
+| `listMyInvites`, `createInbox` | the account's inbox and the invites in it from groups here |
+
+Writes count against the member's `space-write-hour` and `space-write-day`
+limits. On a cluster, a method naming a `group` runs on the node holding
+the group's shard. The two listings read groups only on the node holding
+the account's shard, as the sign-in chooser does.
+
+The server notes each invite a group here writes, from this page or from a
+group's own session (`_invites:{invitee}`, see [Storage](#storage)), so the
+invitee's page can find it. The page also reads the writer set of the
+invitee's inbox, when the inbox is on this server.
+
 ## Storage
 
 Outside Spaces' own rows:
@@ -401,6 +461,10 @@ Outside Spaces' own rows:
   account it concerns (`o`). Deleting the group deletes them.
 - `grpkey/{did:key}` (private, on the group): who added each recovery key,
   and when.
+- `_invites:{invitee}` / `g:{group}` (private): a hint that a group here
+  wrote an invite in someone's inbox, for their account page. It is
+  checked against the group's records whenever it is read, and dropped once
+  none of its invites is live.
 - OAuth sessions and remembered consent for a group carry the member.
 
 And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
@@ -457,7 +521,8 @@ Known differences:
   and an account arriving by `createAccount` doesn't become a group: its
   migration session would be a group session with no member. A group can
   move out of this server, not into it yet.
-- The account page's Groups screens.
+- On the account page: groups hosted on other servers, invites from them,
+  and a moderation queue.
 - On a cluster, the sign-in chooser and consent read a group's records only
   on the node holding its shard: a member signing in through another node
   doesn't see the group yet.
