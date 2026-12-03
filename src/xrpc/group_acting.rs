@@ -107,7 +107,7 @@ async fn index_add(app: &App, member: &str, group: &str) -> XResult<()> {
     app.put_private(&r, vec![super::server::pmut(&r, &name, Some(super::server::to_json_bytes(&v)))]).await
 }
 
-async fn index_remove(app: &App, member: &str, group: &str) -> XResult<()> {
+pub(super) async fn index_remove(app: &App, member: &str, group: &str) -> XResult<()> {
     let r = index_routing(member);
     app.put_private(&r, vec![super::server::pmut(&r, &format!("{INDEX}{group}"), None)]).await
 }
@@ -122,7 +122,15 @@ pub(super) async fn groups_of(app: &App, member: &str) -> Vec<(String, String)> 
     let mut out = Vec::new();
     for (name, _) in rows {
         let Some(group) = name.strip_prefix(INDEX) else { continue };
-        let Ok(Some(acct)) = super::server::account_if_exists(app, group).await else { continue };
+        let acct = match super::server::account_if_exists(app, group).await {
+            Ok(Some(a)) => a,
+            // the group was deleted
+            Ok(None) => {
+                let _ = index_remove(app, member, group).await;
+                continue;
+            }
+            Err(_) => continue,
+        };
         if !crate::groups::is_group(&acct) || acct.status.is_some() {
             continue;
         }

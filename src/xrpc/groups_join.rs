@@ -47,7 +47,7 @@ const MAX_JTI: usize = 128;
 /// The service-auth caller of a person method: a verified service JWT for
 /// `lxm` addressed to this service (or its `#atgrp`), issued by an
 /// account (no `#service` issuer), its `jti` not seen before.
-async fn service_caller(app: &App, headers: &HeaderMap, lxm: &str) -> XResult<String> {
+pub(super) async fn service_caller(app: &App, headers: &HeaderMap, lxm: &str) -> XResult<String> {
     let sa = super::authn::verify_space_service_jwt(app, headers, lxm).await?;
     let me = app.jwt.service_did.as_str();
     if sa.aud != me && sa.aud != format!("{me}#atgrp") {

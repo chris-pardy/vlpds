@@ -2970,6 +2970,10 @@ pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Crede
         return Err(super::takedown_error());
     }
     let is_group = acct.as_ref().is_ok_and(crate::groups::is_group);
+    // a group switched off acts for nobody until it is back on
+    if let Some(st) = acct.as_ref().ok().filter(|a| crate::groups::is_group(a)).and_then(|a| a.status.as_deref()) {
+        return Err(super::inactive_account_error(st));
+    }
     let member = match s {
         Some(s) if s.token_id == jti && s.client_id == client_id => s.member,
         _ => return Err(dpop_fail("invalid_token", "Token has been revoked")),

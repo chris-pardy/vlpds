@@ -2557,7 +2557,7 @@ const WRONG_KEM_KEY: &str = "DID document verification method does not match exp
 /// on, a did:plc is checked against the directory, which must also keep the
 /// server rotation key. Without it, a DID minted here is documented by this
 /// server only, so only a migrated-in DID is checked.
-async fn assert_valid_did_doc(app: &App, a: &Account) -> XResult<()> {
+pub(super) async fn assert_valid_did_doc(app: &App, a: &Account) -> XResult<()> {
     if let (Some(plc), true) = (&app.plc, a.did.starts_with("did:plc:")) {
         let data = plc.client.document_data(&a.did).await?;
         // (a retired server key counts: `vlpds.admin.rotatePlcKeys` moves it)
@@ -2734,6 +2734,7 @@ pub(super) async fn finish_delete(
     reason: &str,
     only_if: Option<crate::worker::AccountCheck>,
 ) -> XResult<()> {
+    super::groups_admin::before_delete(app, did).await;
     let intent = match from {
         DeleteFrom::Account(d) => {
             app.put_private(did, vec![pmut(did, DELETING, Some(to_json_bytes(&d)))]).await?;
@@ -3393,9 +3394,15 @@ struct ServiceAuthQ {
 
 async fn get_service_auth(State(app): AppState, Auth(creds): Auth, Query(q): Query<ServiceAuthQ>) -> XResult<Json<J>> {
     let did = user_did(&creds)?;
-    // a token as the group would carry its whole name elsewhere (0027)
-    creds.refuse_group()?;
     let lxm = q.lxm.as_deref().filter(|l| !l.is_empty());
+    // a token as the group would carry its whole name elsewhere (0027);
+    // moving the group out takes one for createAccount at the new host
+    match lxm {
+        Some(l @ "com.atproto.server.createAccount") if creds.group().is_some() => {
+            super::groups_admin::may_move(&app, &creds, l, &q.aud).await?
+        }
+        _ => creds.refuse_group()?,
+    }
     let (aud_did, fragment) = match q.aud.split_once('#') {
         Some((d, f)) => (d, Some(f)),
         None => (q.aud.as_str(), None),

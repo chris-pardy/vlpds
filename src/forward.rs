@@ -552,7 +552,8 @@ async fn xrpc_target(
     let nsid = req.uri().path().strip_prefix("/xrpc/").unwrap_or("");
     if app.is_some_and(|a| a.config.groups)
         && (crate::groups::join::PERSON_METHODS.contains(&nsid)
-            || crate::groups::moderation::PERSON_METHODS.contains(&nsid))
+            || crate::groups::moderation::PERSON_METHODS.contains(&nsid)
+            || crate::xrpc::groups_admin::METHODS.contains(&nsid))
     {
         return group_target(req).await;
     }

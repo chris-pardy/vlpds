@@ -300,6 +300,89 @@ of these methods, and labeling alone puts nothing in the queue. A
 membership a moderator deletes is an *ejection*, which the history keeps
 and the ejected person may appeal; leaving the group isn't one.
 
+## Lifecycle
+
+A group has no credentials of its own, so switching it off, deleting it,
+its handle and its recovery keys are asked for by a member whose roles hold
+`org.atgrp.authManageAdmin` (the founder's `admin` role does), as the
+reference group host has them. The roles are read from the group's records
+at each call, also while the group is switched off. A member calls these
+methods either as themselves (service auth from their own PDS, or a session
+here with `atproto-proxy: <service DID>#atgrp`, as for
+[joining](#joining-leaving-and-invites)), naming the group in `group`, or
+from a group session whose scope holds `rpc:<method>` for `<service
+DID>#atgrp`, where `group` may be left out. Anyone else gets `403
+Forbidden`, and a DID that isn't a group here gets `GroupNotFound`.
+
+| Method | What it does | Refusals |
+|---|---|---|
+| `org.atgrp.internal.deactivateGroup` (`group`) | switches the group off | `AlreadyDeactivated`, `RepoTakendown` |
+| `org.atgrp.internal.activateGroup` (`group`) | switches it back on, if its DID document still names this server | `NotDeactivated`, `RepoTakendown`, `InvalidRequest` (the DID points elsewhere) |
+| `org.atgrp.internal.deleteGroup` (`group`) | deletes it; answers `tombstoned` | `RepoTakendown` |
+| `org.atgrp.internal.checkGroupHandle` (`group`, `handle`) | whether the group could take the handle now: `ready`, and `message` when a domain doesn't name the group yet | `HandleNotAvailable`, `InvalidRequest` |
+| `org.atgrp.internal.updateGroupHandle` (`group`, `handle`) | gives the group the handle | as `updateHandle`, and `RepoDeactivated` |
+| `org.atgrp.internal.listRecoveryKeys` (`group`) | the DID's rotation keys, highest ranked first: whose each is (`steward`, `operator`, `host`), who added a steward's, `hostHolds`, `max` | |
+| `org.atgrp.internal.addRecoveryKey` (`group`, `key`) | puts a steward's `did:key` on the DID, ahead of this server's | `InvalidKey`, `AlreadyAdded`, `TooManyKeys`, `NotController` |
+| `org.atgrp.internal.removeRecoveryKey` (`group`, `key`) | takes one off | `HostKey`, `UnknownKey`, `NotController` |
+
+**Switched off.** A deactivated group answers `RepoDeactivated`: its repo and
+spaces to readers, `requestJoin` to people. Its sessions stop working: each
+request is refused with `401 AccountDeactivated`, and a refresh ends the
+session. Switched back on, sessions that weren't refreshed meanwhile work
+again. A member can't switch on a group the operator took down.
+
+**Deleted.** Deleting a group deletes its account as the operator's
+`deleteAccount` does (repo, spaces with their policies, join requests,
+moderation queue and history, generation, sessions, private rows) and
+drops it from its members' groups index. Records members wrote in its spaces are theirs and stay where they
+are. With PLC registration, the DID is tombstoned when its document still
+names this server and lists only this server's and the operator's rotation
+keys. With a steward's recovery key on it, the DID is left to the stewards.
+
+**Handles.** A handle under this server's domains, or a domain whose
+`_atproto` record or `/.well-known/atproto-did` names the group, by the
+same rules (and rate limits) as `updateHandle`. A group's session can't
+call `com.atproto.identity.updateHandle`: a group never holds `identity:`.
+
+**Recovery keys.** A steward's key ranks ahead of this server's and the
+operator's, so for 72 hours its holder can undo whatever this server does to
+the group's identity, and can take the group to another host without this
+server. PLC takes five rotation keys, so a group has up to five minus the
+number of operator keys listed (four when only this server's key is
+listed). Only the public `did:key` is sent here. These need a `did:plc`
+registered by this server.
+
+**The operator** uses the account methods every account has:
+`com.atproto.admin.updateSubjectStatus` (`deactivated`, `takedown`; a taken
+down group answers `RepoTakendown`), `com.atproto.admin.deleteAccount`,
+`com.atproto.admin.updateAccountHandle`, and `vlpds.admin.ensureRecoveryKey`,
+which adds the operator's recovery key to groups too. A group can't ask for
+its own deletion: it has no email for `requestAccountDelete`, and a group
+session is never full access.
+
+### Moving a group out
+
+A group moves through the standard account migration, as the spec says,
+driven by a group session of a member whose roles hold both
+`authManageAdmin` and the whole repo (`repo:*`; the `admin` role does), with
+the method in the session's scope (`transition:generic` covers them):
+
+1. `com.atproto.server.getServiceAuth` with `lxm`
+   `com.atproto.server.createAccount` and the new host's DID as `aud`. A
+   group session gets no other service token.
+2. The new host copies the repo (`com.atproto.sync.getRepo`, its blobs) and
+   each group space (`com.atproto.space.exportSpaceMeta` and
+   `com.atproto.space.getRepo`, read as the group).
+3. `com.atproto.identity.requestPlcOperationSignature` answers without
+   sending anything, and `signPlcOperation` signs without a token: a group
+   has no email.
+4. Once the new host has sent the operation, `deactivateGroup` here. The
+   group can't be switched back on here while its DID names another host,
+   and `deleteGroup` then deletes the copy without ending the DID.
+
+Join requests, sessions and moderation state stay here, as the spec says
+private host state does. The new host must implement `org.atgrp.policy`.
+
 ## Storage
 
 Outside Spaces' own rows:
@@ -316,6 +399,8 @@ Outside Spaces' own rows:
   subject (`s`) with its place in the queue's three orders (`c`, `n`,
   `u`), and each event (`e`) indexed by its subject (`h`) and by the
   account it concerns (`o`). Deleting the group deletes them.
+- `grpkey/{did:key}` (private, on the group): who added each recovery key,
+  and when.
 - OAuth sessions and remembered consent for a group carry the member.
 
 And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
@@ -367,8 +452,12 @@ Known differences:
 
 ## What's not here yet
 
-- Deactivating, deleting and moving groups, and the account page's Groups
-  screens.
+- Moving a group in. `importSpaceMeta` refuses an `org.atgrp.policy`
+  space with `UnsupportedPolicy` (as a server without `--groups` does),
+  and an account arriving by `createAccount` doesn't become a group: its
+  migration session would be a group session with no member. A group can
+  move out of this server, not into it yet.
+- The account page's Groups screens.
 - On a cluster, the sign-in chooser and consent read a group's records only
   on the node holding its shard: a member signing in through another node
   doesn't see the group yet.
