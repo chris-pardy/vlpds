@@ -203,6 +203,9 @@ async fn join_by_link(State(app): AppState, Auth(creds): Auth, Json(inp): Json<R
     crate::ratelimit::check_space_write(Some(&me), crate::ratelimit::CREATE_POINTS)?;
     let joined = links::redeem(&app, &inp.group, &me, &inp.code).await?;
     follow_now(&app, &inp.group).await;
+    if matches!(joined, join::Joined::Admitted { .. }) {
+        super::groups_member::confirm_if_here(&app, &me, &inp.group).await;
+    }
     Ok(Json(joined.to_json()))
 }
 

@@ -132,6 +132,8 @@ pub(crate) async fn create_group(app: &App, g: NewGroup) -> XResult<(String, Str
             e.message
         )));
     }
+    // the founder's side of their membership, when their account is here
+    super::groups_member::confirm_if_here(app, &g.founder, &did).await;
     Ok((did, acct.handle))
 }
 

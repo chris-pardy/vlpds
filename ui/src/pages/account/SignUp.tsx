@@ -4,9 +4,17 @@ import { domainOf } from '../../lib/domains'
 import { safeNext } from '../../lib/groups'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
-import { call, setSession } from '../../lib/xrpc'
+import { acall, call, setSession } from '../../lib/xrpc'
 
-type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean }
+type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean; vlpds?: { groups?: boolean } }
+
+/**
+ * With --groups, an inbox for group invites if they asked for one (vlpds.groups.createInbox), so
+ * groups on other servers can invite them. Best effort: the account page offers it again.
+ */
+async function makeInbox(want: boolean | undefined) {
+  if (want) await acall('vlpds.groups.createInbox', { body: {} }).catch(() => {})
+}
 
 /** Where a new account goes: back to the join page it came from (`?next=`), else its overview. */
 const afterSignUp = () => safeNext(new URLSearchParams(location.search).get('next')) ?? '/account'
@@ -24,11 +32,13 @@ export function SignUp() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const [picked, setPicked] = useState<string>()
+  const [inbox, setInbox] = useState(false)
   const domains = d.data?.availableUserDomains ?? []
   // ?domain=at.example.org: an operator's sign-up link for one of the domains
   const linked = `.${(q.get('domain') ?? '').trim().toLowerCase().replace(/^[@.]+/, '')}`
   const domain = picked ?? (domains.includes(linked) ? linked : (domains[0] ?? ''))
   const inviteRequired = !!d.data?.inviteCodeRequired
+  const groups = !!d.data?.vlpds?.groups
   const label = handle.trim().replace(/^@/, '').toLowerCase()
   const under = domainOf(label, domains)
 
@@ -42,6 +52,7 @@ export function SignUp() {
         body: { handle: full, email: email.trim(), password, inviteCode: invite.trim() || undefined },
       })
       setSession(out)
+      await makeInbox(groups && inbox)
       navigate(afterSignUp(), { replace: true })
     } catch (err) {
       setError(err)
@@ -106,6 +117,18 @@ export function SignUp() {
                 <Field label="Invite code" hint="This server only accepts new accounts with an invite.">
                   <input type="text" value={invite} onChange={(e) => setInvite(e.target.value)} autoCapitalize="none" spellCheck={false} required />
                 </Field>
+              )}
+              {groups && (
+                <label className="check">
+                  <input type="checkbox" checked={inbox} onChange={(e) => setInbox(e.target.checked)} />
+                  <span>
+                    Receive group invites
+                    <span className="small muted" style={{ display: 'block' }}>
+                      An inbox where groups on other servers can leave you an invite. Groups here can invite you without one. You can make it later, under
+                      Groups.
+                    </span>
+                  </span>
+                </label>
               )}
               <div className="row between">
                 <Link to="/account" className="small">

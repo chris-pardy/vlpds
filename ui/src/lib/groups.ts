@@ -11,7 +11,14 @@ export type MyGroup = {
   roles: string[]
   admin: boolean
   canManage: boolean
+  /** Hosted on another server: the member's view of it, read from there. */
+  remote?: boolean
+  /** A group elsewhere: where the member stands (`unknown` when it couldn't be reached). */
+  status?: RemoteStatus
+  unreachable?: boolean
 }
+
+export type RemoteStatus = 'member' | 'pending' | 'former' | 'unknown'
 
 export type JoinPolicy = 'open' | 'approval' | 'invite'
 
@@ -63,6 +70,12 @@ export type Group = {
   mail?: boolean
   /** The email notices the member's roles would get here, and whether each is on. */
   notices?: Partial<Record<NoticeKind, boolean>>
+  /** vlpds.groups.getRemoteGroup: a group on another server, which is managed there. */
+  remote?: boolean
+  /** A group elsewhere: its group host's service DID. */
+  host?: string
+  /** Whether the signed-in account has blocked the group's invites. */
+  blocked?: boolean
 }
 
 export type NoticeKind = 'joinRequests' | 'reports'
@@ -109,7 +122,34 @@ export type Invite = {
   expiresAt?: string | null
   message?: string | null
   live: boolean
-  group?: { did: string; handle: string; displayName: string; description?: string | null }
+  group?: { did: string; handle: string; displayName: string; description?: string | null; remote?: boolean }
+}
+
+/** A group whose invites the signed-in account blocked (listMyInvites' `blocked`). */
+export type BlockedGroup = { did: string; handle?: string | null; blockedAt?: string }
+
+/** org.atgrp.mod.defs#eventView: as the subject sees it, nobody is named and notes are left out. */
+export type ModEvent = {
+  eventId: string
+  createdAt: string
+  /** A DID, or a record's at:// URI. */
+  subject: string
+  cid?: string
+  createdBy?: string
+  createdByHandle?: string | null
+  event: { $type: string; [k: string]: unknown }
+}
+
+/** org.atgrp.mod.defs#subjectView, with a DID subject's handle. */
+export type ModSubject = {
+  subject: string
+  handle?: string | null
+  status: 'open' | 'resolved'
+  createdAt: string
+  updatedAt: string
+  reportCount: number
+  tags: string[]
+  cid?: string
 }
 
 /** An app signed in to the group (vlpds.groups.listSessions), for the member it acts for. */
@@ -235,4 +275,82 @@ export function joinPath(group: string, code: string): string {
 export function safeNext(next: string | null | undefined): string | undefined {
   if (!next || !next.startsWith('/') || next.startsWith('//') || next.includes('\\')) return undefined
   return next.startsWith('/groups/join/') || next === '/account' || next.startsWith('/account/') ? next : undefined
+}
+
+/** Where the signed-in account stands with a group on another server, in words (none for a member). */
+export function remoteStatusLabel(g: Pick<MyGroup, 'status' | 'unreachable'>): string | undefined {
+  if (g.unreachable || g.status === 'unknown') return "Its server can't be reached right now"
+  return { pending: 'Asked to join', former: 'No longer a member', member: undefined }[g.status ?? 'member']
+}
+
+/** org.atgrp.mod.defs#reasonType's known values, by name. */
+const REASONS: Record<string, string> = {
+  reasonSpam: 'spam',
+  reasonViolation: 'a rule broken',
+  reasonMisleading: 'misleading',
+  reasonNsfw: 'not safe for work',
+  reasonRude: 'rude',
+  reasonOther: 'other',
+}
+
+/** A report's reason type in words. */
+export function reasonLabel(t: unknown): string {
+  const s = String(t ?? '')
+  const name = s.slice(s.lastIndexOf('#') + 1)
+  return REASONS[name] ?? (name.replace(/^reason/, '').toLowerCase() || 'no reason given')
+}
+
+/** One moderation event in words, for a history list. */
+export function eventText(e: Pick<ModEvent, 'event'>): string {
+  const ev = e.event
+  const type = ev.$type.slice(ev.$type.lastIndexOf('#') + 1)
+  const list = (v: unknown) => (Array.isArray(v) ? v.join(', ') : '')
+  switch (type) {
+    case 'reportEvent':
+      return `Reported: ${reasonLabel(ev.reasonType)}${ev.reason ? ` (“${ev.reason}”)` : ''}`
+    case 'appealEvent':
+      return `Appealed${ev.note ? `: “${ev.note}”` : ''}`
+    case 'statusEvent': {
+      const st = ev.status === 'resolved' ? 'Resolved' : 'Opened'
+      return `${st}${ev.note ? `, noting “${ev.note}”` : ''}`
+    }
+    case 'tagEvent': {
+      const parts = [ev.add && `tagged ${list(ev.add)}`, ev.remove && `untagged ${list(ev.remove)}`].filter(Boolean)
+      const t = parts.join('; ')
+      return t ? t[0].toUpperCase() + t.slice(1) : 'Tags changed'
+    }
+    case 'labelEvent':
+      return `${ev.deleted ? 'Label taken off' : 'Labeled'} “${ev.val}”`
+    case 'ejectEvent':
+      return 'Removed from the group'
+    default:
+      return type
+  }
+}
+
+/** The subjects of a history the subject may appeal, each once, newest first (a report never is one). */
+export function appealable(events: ModEvent[]): string[] {
+  const out: string[] = []
+  for (const e of events) {
+    const type = e.event.$type.slice(e.event.$type.lastIndexOf('#') + 1)
+    if (type === 'appealEvent' || type === 'reportEvent') continue
+    if (!out.includes(e.subject)) out.push(e.subject)
+  }
+  return out
+}
+
+/** A subject as the queue shows it: @handle or the DID for an account, else "a record by …". */
+export function subjectLabel(s: { subject: string; handle?: string | null }): string {
+  if (s.subject.startsWith('did:')) return s.handle ? `@${s.handle}` : s.subject
+  const m = /^at:\/\/([^/]+)\/([^/]+)\/([^/]+)$/.exec(s.subject)
+  if (!m) return s.subject
+  const what = m[2] === 'app.bsky.feed.post' ? 'A post' : 'A record'
+  return `${what} by ${s.handle ? `@${s.handle}` : m[1]}`
+}
+
+/** Tags typed into a box: split on commas and spaces, lowercase letters and dashes only, each once. */
+export function parseTags(v: string): { tags: string[]; bad: string[] } {
+  const words = v.split(/[\s,]+/).filter(Boolean)
+  const tags = [...new Set(words.filter((w) => /^[a-z-]+$/.test(w)))]
+  return { tags, bad: words.filter((w) => !/^[a-z-]+$/.test(w)) }
 }

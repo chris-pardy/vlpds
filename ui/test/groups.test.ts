@@ -1,6 +1,29 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appPasswordAccess, assigns, expiryIn, inviteKey, joinPath, joinPolicyLabel, linkStateLabel, permissionLabel, roleName, safeNext, sessionApp, splitPermissions, usesLabel, validRoleId, who } from '../src/lib/groups.ts'
+import {
+  appealable,
+  appPasswordAccess,
+  assigns,
+  eventText,
+  expiryIn,
+  inviteKey,
+  joinPath,
+  joinPolicyLabel,
+  linkStateLabel,
+  parseTags,
+  permissionLabel,
+  reasonLabel,
+  remoteStatusLabel,
+  roleName,
+  safeNext,
+  sessionApp,
+  splitPermissions,
+  subjectLabel,
+  usesLabel,
+  validRoleId,
+  who,
+  type ModEvent,
+} from '../src/lib/groups.ts'
 
 const SETS = [
   { id: 'include:org.atgrp.authManageMembers', title: 'Group members', detail: 'Manage members.' },
@@ -70,4 +93,48 @@ test('after signing up from a join page, back to it and nowhere else', () => {
   assert.equal(safeNext('/account'), '/account')
   for (const bad of [null, undefined, '', 'https://evil.example', '//evil.example/groups/join/x', '/\\evil.example', '/admin', 'groups/join/x', '/accounts'])
     assert.equal(safeNext(bad), undefined, String(bad))
+})
+
+test('a group elsewhere says where you stand with it', () => {
+  assert.equal(remoteStatusLabel({ status: 'member' }), undefined)
+  assert.equal(remoteStatusLabel({}), undefined)
+  assert.equal(remoteStatusLabel({ status: 'pending' }), 'Asked to join')
+  assert.equal(remoteStatusLabel({ status: 'former' }), 'No longer a member')
+  assert.equal(remoteStatusLabel({ status: 'unknown', unreachable: true }), "Its server can't be reached right now")
+})
+
+const ev = (subject: string, $type: string, rest: Record<string, unknown> = {}): ModEvent => ({
+  eventId: `e-${$type}`,
+  createdAt: '2026-11-01T00:00:00.000Z',
+  subject,
+  event: { $type: `org.atgrp.mod.defs#${$type}`, ...rest },
+})
+
+test('moderation events read as what happened', () => {
+  assert.equal(eventText(ev('did:plc:a', 'reportEvent', { reasonType: 'org.atgrp.mod.defs#reasonSpam', reason: 'ads' })), 'Reported: spam (“ads”)')
+  assert.equal(eventText(ev('did:plc:a', 'reportEvent', { reasonType: 'org.atgrp.mod.defs#reasonFuture' })), 'Reported: future')
+  assert.equal(eventText(ev('did:plc:a', 'appealEvent', { note: 'it was a joke' })), 'Appealed: “it was a joke”')
+  assert.equal(eventText(ev('did:plc:a', 'statusEvent', { status: 'resolved' })), 'Resolved')
+  assert.equal(eventText(ev('did:plc:a', 'statusEvent', { status: 'open', note: 'look again' })), 'Opened, noting “look again”')
+  assert.equal(eventText(ev('did:plc:a', 'tagEvent', { add: ['spam', 'bot'], remove: ['new'] })), 'Tagged spam, bot; untagged new')
+  assert.equal(eventText(ev('did:plc:a', 'labelEvent', { val: 'hide' })), 'Labeled “hide”')
+  assert.equal(eventText(ev('did:plc:a', 'labelEvent', { val: 'hide', deleted: true })), 'Label taken off “hide”')
+  assert.equal(eventText(ev('did:plc:a', 'ejectEvent')), 'Removed from the group')
+  assert.equal(reasonLabel(undefined), 'no reason given')
+})
+
+test('what a member may appeal: each subject decided on, once', () => {
+  const post = 'at://did:plc:a/app.bsky.feed.post/3k'
+  const events = [ev(post, 'labelEvent', { val: 'hide' }), ev('did:plc:a', 'appealEvent'), ev('did:plc:a', 'ejectEvent'), ev(post, 'statusEvent', { status: 'resolved' })]
+  assert.deepEqual(appealable(events), [post, 'did:plc:a'])
+  assert.deepEqual(appealable([ev('did:plc:a', 'reportEvent')]), [])
+})
+
+test('the moderation queue names its subjects and takes tags as typed', () => {
+  assert.equal(subjectLabel({ subject: 'did:plc:a', handle: 'a.test' }), '@a.test')
+  assert.equal(subjectLabel({ subject: 'did:plc:a' }), 'did:plc:a')
+  assert.equal(subjectLabel({ subject: 'at://did:plc:a/app.bsky.feed.post/3k', handle: 'a.test' }), 'A post by @a.test')
+  assert.equal(subjectLabel({ subject: 'at://did:plc:a/org.example.thing/3k' }), 'A record by did:plc:a')
+  assert.deepEqual(parseTags('spam, bot  spam'), { tags: ['spam', 'bot'], bad: [] })
+  assert.deepEqual(parseTags('Spam,ok-tag,x1'), { tags: ['ok-tag'], bad: ['Spam', 'x1'] })
 })

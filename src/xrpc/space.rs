@@ -2371,6 +2371,10 @@ pub(super) async fn process_notify_write(
         tracing::debug!(space = %hex::encode(space.sid), "notifyRepoUpdate to a taken-down space dropped");
         return Ok(Notified::Noop);
     }
+    // a group the owner of an invite inbox blocked, or one too many
+    if !super::groups_member::inbox_admits(app, space, writer).await? {
+        return Err(forbidden("This inbox doesn't take invites from this group"));
+    }
     // a group's verdict is by the writer's roles now: made against the
     // group's generation, so a role taken away meanwhile can't admit it
     let admit = || async {

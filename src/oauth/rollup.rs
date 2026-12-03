@@ -101,6 +101,9 @@ pub struct Row {
 pub struct SpaceNames {
     pub decls: HashMap<String, crate::lexicon::SpaceDecl>,
     pub handles: HashMap<String, String>,
+    /// A group's session (`--groups`): its handle, which a `self`
+    /// authority names, as the spaces are the group's, not the member's.
+    pub acting_for: Option<String>,
 }
 
 pub struct Request<'a> {
@@ -383,6 +386,7 @@ fn ns_label(ns: &str) -> String {
         "com.atproto.sync" => "Repository sync".into(),
         "com.atproto.label" => "Labels".into(),
         "com.atproto.lexicon" => "Lexicons".into(),
+        "org.atgrp" => "Groups".into(),
         _ => ns_domain(ns),
     }
 }
@@ -431,6 +435,17 @@ fn method(lxm: &str) -> Option<(&'static str, &'static str)> {
         "app.bsky.notification.unregisterPush" => ("Unregister", "push notifications"),
         "app.bsky.contact.importContacts" => ("Import", "your contacts"),
         "com.atproto.moderation.createReport" => ("Send", "reports"),
+        // Atmosphere Groups: a person's, then a group's
+        "org.atgrp.requestJoin" => ("Send", "requests to join groups"),
+        "org.atgrp.cancelJoinRequest" => ("Withdraw", "requests to join groups"),
+        "org.atgrp.leaveGroup" => ("Leave", "groups"),
+        "org.atgrp.mod.submitReport" => ("Send", "reports to groups"),
+        "org.atgrp.mod.submitAppeal" => ("Send", "appeals of groups' moderation decisions about you"),
+        "org.atgrp.mod.querySelfHistory" => ("Read", "groups' moderation decisions about you"),
+        "org.atgrp.listJoinRequests" => ("Read", "requests to join the group"),
+        "org.atgrp.denyJoinRequest" => ("Deny", "requests to join the group"),
+        "org.atgrp.mod.querySubjects" | "org.atgrp.mod.querySubjectHistory" => ("Read", "the group's moderation queue"),
+        "org.atgrp.mod.updateSubject" => ("Change", "the group's moderation queue"),
         _ => return None,
     })
 }
@@ -459,8 +474,37 @@ fn bsky_area(sub: &str) -> Option<&'static str> {
     })
 }
 
-const VERB_ORDER: [&str; 9] =
-    ["Read", "Search", "Change", "Send", "Import", "Register", "Unregister", "Upload", "Call"];
+const VERB_ORDER: [&str; 12] = [
+    "Read",
+    "Search",
+    "Change",
+    "Send",
+    "Withdraw",
+    "Deny",
+    "Leave",
+    "Import",
+    "Register",
+    "Unregister",
+    "Upload",
+    "Call",
+];
+
+/// Atmosphere Groups' record types by name (`--groups`), in a group's
+/// spaces; `com.atproto.label.record` only there.
+fn group_collection(c: &str) -> Option<&'static str> {
+    Some(match c {
+        "org.atgrp.confirmation" => "your confirmation that you're a member",
+        "org.atgrp.about" => "the group's profile",
+        "org.atgrp.config" => "the group's settings",
+        "org.atgrp.rule" => "rules",
+        "org.atgrp.labeler" => "the group's labeler",
+        "org.atgrp.role" => "roles",
+        "org.atgrp.membership" => "memberships",
+        "org.atgrp.invite" => "invites",
+        "com.atproto.label.record" => "labels",
+        _ => return None,
+    })
+}
 
 /// "a, b and c".
 fn join_and<S: AsRef<str>>(v: &[S]) -> String {
@@ -1340,9 +1384,10 @@ pub fn describe_space(p: &SpacePermission, names: &SpaceNames) -> String {
         Some(d) if p.space_type != "*" => p.clone().with_default_collections(&d.collections),
         _ => p.clone(),
     };
-    let owner = match p.authority.as_str() {
-        "self" => "your account".to_string(),
-        did => names.handles.get(did).map(|h| format!("@{h}")).unwrap_or_else(|| did.to_string()),
+    let owner = match (p.authority.as_str(), &names.acting_for) {
+        ("self", Some(group)) => format!("the group @{group}"),
+        ("self", None) => "your account".to_string(),
+        (did, _) => names.handles.get(did).map(|h| format!("@{h}")).unwrap_or_else(|| did.to_string()),
     };
     let kind = decl.map(|d| d.name.clone()).unwrap_or_else(|| p.space_type.clone());
     let what = match (p.space_type.as_str(), p.authority.as_str()) {
@@ -1364,11 +1409,20 @@ pub fn describe_space(p: &SpacePermission, names: &SpaceNames) -> String {
         _ => join_and(&verbs),
     };
     if let Some(c) = p.collection.as_ref().filter(|_| !verbs.is_empty()) {
-        let colls = match c.iter().any(|c| c == "*") {
-            true => "any collection".to_string(),
-            false => join_and(&c.iter().map(String::as_str).collect::<Vec<_>>()),
+        let plain: Option<Vec<&str>> = match p.space_type.starts_with("org.atgrp.") {
+            true => c.iter().map(|c| group_collection(c)).collect(),
+            false => None,
         };
-        parts.push(format!("{write} records in {colls}"));
+        match plain {
+            Some(words) => parts.push(format!("{write} {}", join_and(&words))),
+            None => {
+                let colls = match c.iter().any(|c| c == "*") {
+                    true => "any collection".to_string(),
+                    false => join_and(&c.iter().map(String::as_str).collect::<Vec<_>>()),
+                };
+                parts.push(format!("{write} records in {colls}"));
+            }
+        }
     }
     // the token request fails rather than guess at what was meant
     let unresolved =
