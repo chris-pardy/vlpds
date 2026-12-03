@@ -73,14 +73,22 @@ async fn well_known_did_json(State(app): AppState) -> Response {
     if !did.starts_with("did:web:") {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    Json(service_did_doc(did, &app.public_url)).into_response()
+    Json(service_did_doc(did, &app.public_url, app.config.groups)).into_response()
 }
 
-pub(crate) fn service_did_doc(did: &str, public_url: &str) -> J {
+/// With `groups`, also the group host service (`#atgrp`, as the reference
+/// group host): people's PDSes reach the `org.atgrp.*` methods here with
+/// `atproto-proxy: <did>#atgrp`.
+pub(crate) fn service_did_doc(did: &str, public_url: &str, groups: bool) -> J {
+    let url = public_url.trim_end_matches('/');
+    let mut service = vec![json!({"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": url})];
+    if groups {
+        service.push(json!({"id": "#atgrp", "type": "AtgrpGroupHost", "serviceEndpoint": url}));
+    }
     json!({
         "@context": ["https://www.w3.org/ns/did/v1"],
         "id": did,
-        "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": public_url.trim_end_matches('/')}],
+        "service": service,
     })
 }
 

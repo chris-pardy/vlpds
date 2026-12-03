@@ -165,6 +165,32 @@ pub struct SpaceReq {
     pub reply: tokio::sync::oneshot::Sender<Result<SpaceAck, SpaceError>>,
     /// Admission permit, held while queued.
     pub permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    /// Runs the op only if the account's group generation is still the
+    /// one its caller checked against. None: no generation is read or
+    /// written.
+    pub group: Option<GroupGuard>,
+}
+
+/// Optimistic concurrency for a group's space ops. A group's write checks
+/// run in the handler against a snapshot of the group's records (in its
+/// own spaces); the worker, which orders every op of the account, refuses
+/// the op with [`SpaceError::Stale`] if the generation moved since that
+/// snapshot, so each check holds for exactly the state the op commits on,
+/// as in a transaction. The generation is the account's `sV` row
+/// (`state::space_group_gen_key`), absent meaning 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupGuard {
+    /// The generation the caller's snapshot read.
+    pub expect: u64,
+    /// The op changes what later checks read (roles, members, a group
+    /// space's policy): its entry also moves the generation to
+    /// `expect + 1`, in the same mutations, so it is durable and
+    /// replicated with the op or not at all. Only an op that writes
+    /// something bumps: one that ends up writing nothing (a delete of a
+    /// missing record, a notify that isn't newer, a tombstone deleted
+    /// again, a refused op) changed nothing a check reads, so the checks
+    /// of ops queued behind it still hold.
+    pub bump: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +252,10 @@ pub enum SpaceError {
     /// The repo has no head but rows of it remain (an import or a sweep
     /// stopped part way): they're cleared before the write, handed back.
     Unswept(Vec<SpaceWrite>),
+    /// The account's group generation isn't the [`GroupGuard`]'s `expect`:
+    /// nothing was written, and the caller checks again on a fresh
+    /// snapshot.
+    Stale,
 }
 
 impl From<WriteError> for SpaceError {
@@ -343,6 +373,9 @@ impl HostHead {
 pub struct SpaceStates {
     pub repos: HashMap<SpaceId, SpaceHead>,
     pub hosts: HashMap<SpaceId, HostHead>,
+    /// The account's group generation after every entry sent, applied or
+    /// not (None: not read yet; read by the first guarded op).
+    pub group_gen: Option<u64>,
 }
 
 impl SpaceStates {
@@ -380,11 +413,14 @@ pub struct SpaceNeed {
     /// The whole member list and the published member records.
     member_lists: Vec<SpaceId>,
     registrations: Vec<(SpaceId, [u8; 32])>,
+    /// The account's `sV` row.
+    group_gen: bool,
 }
 
 impl SpaceNeed {
     pub fn is_empty(&self) -> bool {
-        self.heads.is_empty()
+        !self.group_gen
+            && self.heads.is_empty()
             && self.paths.is_empty()
             && self.hosts.is_empty()
             && self.writers.is_empty()
@@ -441,6 +477,9 @@ impl SpaceNeed {
     /// Adds what `req` needs that `st` doesn't hold.
     pub fn add(&mut self, st: &SpaceStates, req: &SpaceReq) {
         let (sid, uri, did) = (req.sid, &req.uri, &*req.did);
+        if req.group.is_some() && st.group_gen.is_none() {
+            self.group_gen = true;
+        }
         match &req.op {
             SpaceOp::Write { writes } => {
                 self.head(st, sid, uri);
@@ -547,6 +586,18 @@ pub struct Fetched {
     /// A space's whole `sM` list and the published member records.
     member_lists: Vec<(SpaceId, Vec<(String, MemberRow)>, Vec<(String, PathRec)>)>,
     registrations: Vec<(SpaceId, [u8; 32], Option<RegRow>)>,
+    group_gen: Option<u64>,
+}
+
+/// The account's committed group generation (0 when it has no `sV` row),
+/// as `db` (the shard, or a snapshot of it) holds it. A handler reads it
+/// from the same snapshot as the group records its checks read, and passes
+/// it as [`GroupGuard::expect`].
+pub async fn read_group_gen<R: slatedb::DbReadOps + Sync + ?Sized>(db: &R, did: &str) -> anyhow::Result<u64> {
+    match db.get(state::space_group_gen_key(did)).await? {
+        Some(v) => super::rows::decode_group_gen(&v),
+        None => Ok(0),
+    }
 }
 
 /// Reads what `need` names. A head or space row naming another URI than
@@ -554,6 +605,9 @@ pub struct Fetched {
 pub async fn fetch(db: &slatedb::Db, did: &str, need: SpaceNeed) -> anyhow::Result<Fetched> {
     let get = |k: Vec<u8>| db.get(k);
     let mut f = Fetched::default();
+    if need.group_gen {
+        f.group_gen = Some(read_group_gen(db, did).await?);
+    }
     for (sid, uri) in need.heads {
         let row = get(state::space_head_key(did, &sid)).await?.map(|v| HeadRow::decode(&v)).transpose()?;
         if let Some(r) = &row {
@@ -628,6 +682,9 @@ pub async fn fetch(db: &slatedb::Db, did: &str, need: SpaceNeed) -> anyhow::Resu
 
 /// Installs fetched state; what is already held is newer and kept.
 pub fn install(st: &mut SpaceStates, f: Fetched) {
+    if let Some(g) = f.group_gen {
+        st.group_gen.get_or_insert(g);
+    }
     for (sid, uri, row) in f.heads {
         st.repos.entry(sid).or_insert_with(|| SpaceHead::new(uri, row));
     }
@@ -686,6 +743,29 @@ pub fn install(st: &mut SpaceStates, f: Fetched) {
             h.registrations.entry(id).or_insert(row);
         }
     }
+}
+
+/// Refuses a guarded op whose `expect` isn't the generation as of the
+/// entries already sent. Runs before the op touches any held state, so a
+/// stale op changes nothing.
+pub fn check_group(st: &SpaceStates, guard: Option<GroupGuard>) -> Result<(), SpaceError> {
+    let Some(g) = guard else { return Ok(()) };
+    match st.group_gen {
+        Some(gen) if gen == g.expect => Ok(()),
+        Some(_) => Err(SpaceError::Stale),
+        None => Err(internal("group generation not loaded")),
+    }
+}
+
+/// Adds the bump of a passed guard to an op's entry: only one that writes
+/// something (`muts` not empty), and only with [`GroupGuard::bump`]. The
+/// held generation moves as the entry is sent, so the next op queued
+/// behind it checks against it.
+pub fn bump_group(st: &mut SpaceStates, did: &str, guard: Option<GroupGuard>, muts: &mut Vec<Mutation>) {
+    let Some(g) = guard.filter(|g| g.bump && !muts.is_empty()) else { return };
+    let next = g.expect + 1;
+    muts.push(put(state::space_group_gen_key(did), super::rows::encode_group_gen(next)));
+    st.group_gen = Some(next);
 }
 
 fn put(key: Vec<u8>, val: Bytes) -> Mutation {
@@ -984,7 +1064,9 @@ pub fn record_writer(
                 None if host.members_complete => *public_write,
                 None => return Err(internal("space member not loaded")),
             },
-            Policy::Managed { .. } => managing_app == Some(true),
+            // the caller's verdict, by the policy's grants and the writer's
+            // roles (src/groups), made against the group's generation
+            Policy::Managed { .. } | Policy::Group(_) => managing_app == Some(true),
         };
     if !allowed {
         return Err(SpaceError::NotAuthorized("Repo is not authorized to write to the space".into()));
@@ -2177,6 +2259,59 @@ mod tests {
         assert_eq!(st.repos[&sid].rev, Some(c.rev));
     }
 
+    /// A guarded op reads the generation once (absent: 0), and a held one
+    /// is never replaced by a read: it counts entries not applied yet.
+    #[test]
+    fn group_guard() {
+        let did = "did:plc:group";
+        let uri: Arc<str> = URI.into();
+        let req = |group| SpaceReq {
+            did: did.into(),
+            uri: uri.clone(),
+            sid: state::space_id(URI),
+            op: SpaceOp::RemoveWriter { writer: "did:plc:w".into() },
+            spaces: Arc::new(super::super::Spaces::default()),
+            reply: tokio::sync::oneshot::channel().0,
+            permit: None,
+            group,
+        };
+        let g = |expect, bump| Some(GroupGuard { expect, bump });
+        let mut st = SpaceStates::default();
+        let mut need = SpaceNeed::default();
+        need.add(&st, &req(None));
+        assert!(!need.group_gen, "unguarded ops never read it");
+        need.add(&st, &req(g(0, true)));
+        assert!(need.group_gen);
+        assert!(check_group(&st, None).is_ok());
+        let e = check_group(&st, g(0, true)).unwrap_err();
+        assert!(matches!(e, SpaceError::Write(WriteError::Internal(_))), "not guessed: {e:?}");
+        install(&mut st, Fetched { group_gen: Some(0), ..Default::default() });
+        let mut need = SpaceNeed::default();
+        need.add(&st, &req(g(0, true)));
+        assert!(!need.group_gen);
+
+        assert!(check_group(&st, g(0, true)).is_ok());
+        assert!(matches!(check_group(&st, g(1, true)), Err(SpaceError::Stale)));
+        // nothing written, or no bump asked: unchanged
+        let mut muts = Vec::new();
+        bump_group(&mut st, did, g(0, true), &mut muts);
+        assert!(muts.is_empty() && st.group_gen == Some(0));
+        let mut muts = vec![del(b"k".to_vec())];
+        bump_group(&mut st, did, g(0, false), &mut muts);
+        bump_group(&mut st, did, None, &mut muts);
+        assert!(muts.len() == 1 && st.group_gen == Some(0));
+        // in the op's own mutations, and held at once for the next op
+        bump_group(&mut st, did, g(0, true), &mut muts);
+        assert_eq!(muts.len(), 2);
+        assert_eq!(muts[1].key.to_vec(), state::space_group_gen_key(did));
+        assert_eq!(super::super::rows::decode_group_gen(muts[1].val.as_ref().unwrap()).unwrap(), 1);
+        assert_eq!(st.group_gen, Some(1));
+        assert!(matches!(check_group(&st, g(0, true)), Err(SpaceError::Stale)));
+        // a read finishing after the bump was sent doesn't undo it
+        install(&mut st, Fetched { group_gen: Some(0), ..Default::default() });
+        assert_eq!(st.group_gen, Some(1));
+    }
+
     /// An updateSpace reads the member list once: what it needs is all
     /// held after one fetch (the worker fetches until it needs nothing).
     #[test]
@@ -2193,6 +2328,7 @@ mod tests {
             spaces: Arc::new(super::super::Spaces::default()),
             reply: tx,
             permit: None,
+            group: None,
         };
         let mut st = SpaceStates::default();
         let mut need = SpaceNeed::default();

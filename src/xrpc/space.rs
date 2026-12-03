@@ -16,7 +16,7 @@ use crate::space::lthash::LtHash;
 use crate::space::mac;
 use crate::space::outbox::{Outcome, Pending};
 use crate::space::repo::{
-    PutScopes, SameRev, SpaceAck, SpaceError, SpaceOp, SpaceOutcome, SpaceReq, SpaceWrite, MAX_WRITES,
+    GroupGuard, PutScopes, SameRev, SpaceAck, SpaceError, SpaceOp, SpaceOutcome, SpaceReq, SpaceWrite, MAX_WRITES,
 };
 use crate::space::revocations;
 use crate::space::rows::{HeadRow, OpRow};
@@ -64,7 +64,7 @@ pub(super) fn spaces(app: &App) -> XResult<&Arc<Spaces>> {
 }
 
 /// A `space-ref` parameter, canonical.
-pub(super) struct Space {
+pub(crate) struct Space {
     pub uri: String,
     pub authority: String,
     pub space_type: String,
@@ -115,6 +115,7 @@ pub(super) fn space_error(e: SpaceError) -> XrpcError {
         SpaceError::NotAuthorized(m) => forbidden(m),
         SpaceError::Unswept(_) => XrpcError::unavailable("Unavailable", "the space repo is being cleared; retry"),
         SpaceError::SameRev => XrpcError::internal("an unchecked same-rev notify"),
+        SpaceError::Stale => XrpcError::unavailable(GROUP_CHANGED, "the group changed; retry"),
     }
 }
 
@@ -127,15 +128,112 @@ fn forbidden(m: impl Into<String>) -> XrpcError {
 /// first write over rows an import or a sweep left behind clears them and
 /// runs again.
 pub(super) async fn submit_space(app: &App, did: &str, space: &Space, op: SpaceOp) -> XResult<SpaceAck> {
+    submit_space_with(app, did, space, op, None).await
+}
+
+/// [`submit_space`] of a group's op under `guard` (`GroupGuard`): refused
+/// with a 503 [`GROUP_CHANGED`] when the group's generation moved since the
+/// caller's snapshot, nothing written. Run it inside [`with_group_retry`],
+/// which reads and checks again on a fresh snapshot.
+///
+/// Like every space op it goes to the local worker of `did`: a request is
+/// served at the node owning its routing key (`crate::forward` proxies the
+/// whole HTTP request, never an op), so the guard has no wire form. A group
+/// handler runs at the node owning the group's shard: elsewhere both its
+/// snapshot read ([`group_gen`]) and the worker answer ShardMoved, nothing
+/// done.
+pub(crate) async fn submit_space_guarded(
+    app: &App,
+    did: &str,
+    space: &Space,
+    op: SpaceOp,
+    guard: GroupGuard,
+) -> XResult<SpaceAck> {
+    submit_space_with(app, did, space, op, Some(guard)).await
+}
+
+/// `XrpcError::error` of a [`SpaceError::Stale`] refusal: internal to
+/// [`with_group_retry`], which retries it.
+pub const GROUP_CHANGED: &str = "GroupChanged";
+
+/// Tries of [`with_group_retry`].
+const GROUP_TRIES: usize = 5;
+
+/// Runs a group handler's read, checks and guarded submit (`f`) again,
+/// from scratch, while its op is refused as stale (another op on the group
+/// committed between its snapshot and its turn on the worker). Each try
+/// reads a newer state, so this only gives up under a burst of
+/// concurrent changes to one group: a 503 the client may retry.
+// the groups handlers (`crate::xrpc::groups`) are its callers
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn with_group_retry<T, F, Fut>(mut f: F) -> XResult<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = XResult<T>>,
+{
+    for _ in 0..GROUP_TRIES {
+        match f().await {
+            Err(e) if e.error == GROUP_CHANGED => continue,
+            r => return r,
+        }
+    }
+    Err(XrpcError::unavailable(
+        "Unavailable",
+        format!("the group changed under this request {GROUP_TRIES} times in a row; retry"),
+    ))
+}
+
+/// The committed group generation of `did` (0 if it never moved), from a
+/// snapshot of its shard: the `expect` of a guard for checks that read
+/// nothing else. Checks reading the group's records read it with them,
+/// from their snapshot ([`group_gen_in`]).
+pub async fn group_gen(app: &App, did: &str) -> XResult<u64> {
+    let p = app.partition(did)?;
+    let snap = p.db.snapshot().map_err(XrpcError::from_err)?;
+    group_gen_in(&*snap, did).await
+}
+
+/// [`group_gen`] as `db` (a `p.db.snapshot()` the caller reads the group's
+/// records from too, or the shard itself) holds it.
+pub async fn group_gen_in<R: slatedb::DbReadOps + Sync + ?Sized>(db: &R, did: &str) -> XResult<u64> {
+    crate::space::repo::read_group_gen(db, did).await.map_err(XrpcError::from_err)
+}
+
+/// Test hook: [`submit_space_guarded`] (or, without a guard,
+/// [`submit_space`]) of `op` in `space` (a space URI), unretried, so a test
+/// sees a stale refusal as the [`GROUP_CHANGED`] 503.
+#[doc(hidden)]
+pub async fn submit_space_for_test(
+    app: &App,
+    did: &str,
+    space: &str,
+    op: SpaceOp,
+    guard: Option<GroupGuard>,
+) -> XResult<SpaceAck> {
+    let space = Space::parse(space)?;
+    match guard {
+        Some(g) => submit_space_guarded(app, did, &space, op, g).await,
+        None => submit_space(app, did, &space, op).await,
+    }
+}
+
+async fn submit_space_with(
+    app: &App,
+    did: &str,
+    space: &Space,
+    op: SpaceOp,
+    guard: Option<GroupGuard>,
+) -> XResult<SpaceAck> {
     let again = match &op {
         SpaceOp::Write { .. } => None,
         op => op.host_retry(),
     };
-    let ack = match submit_space_once(app, did, space, op).await? {
+    // the first try wrote nothing (no bump either): the same guard holds
+    let ack = match submit_space_once_with(app, did, space, op, guard).await? {
         Err(SpaceError::Unswept(writes)) => {
             super::space_import::sweep_unheaded(app, did, space).await?;
             let op = again.unwrap_or(SpaceOp::Write { writes });
-            submit_space_once(app, did, space, op).await?.map_err(space_error)
+            submit_space_once_with(app, did, space, op, guard).await?.map_err(space_error)
         }
         r => r.map_err(space_error),
     }?;
@@ -163,6 +261,16 @@ pub(super) async fn submit_space_once(
     space: &Space,
     op: SpaceOp,
 ) -> XResult<Result<SpaceAck, SpaceError>> {
+    submit_space_once_with(app, did, space, op, None).await
+}
+
+async fn submit_space_once_with(
+    app: &App,
+    did: &str,
+    space: &Space,
+    op: SpaceOp,
+    group: Option<GroupGuard>,
+) -> XResult<Result<SpaceAck, SpaceError>> {
     let sp = spaces(app)?.clone();
     let Ok(permit) = app.write_permits.clone().try_acquire_owned() else {
         metrics::WRITES_SHED.inc();
@@ -177,6 +285,7 @@ pub(super) async fn submit_space_once(
         spaces: sp,
         reply: tx,
         permit: Some(permit),
+        group,
     };
     app.workers.route(did).send(WorkerMsg::Space(req)).map_err(XrpcError::from_err)?;
     rx.await.map_err(|_| XrpcError::internal("worker dropped request"))
@@ -2213,19 +2322,39 @@ pub(super) async fn process_notify_write(
         tracing::debug!(space = %hex::encode(space.sid), "notifyRepoUpdate to a taken-down space dropped");
         return Ok(Notified::Noop);
     }
-    let managing_app = match &row.policy {
-        crate::space::rows::Policy::Managed { .. } if writer != space.authority => {
-            Some(super::space_policy::authorize_repo(app, space, &row, Some(writer), "write", None).await?)
-        }
-        _ => None,
+    // a group's verdict is by the writer's roles now: made against the
+    // group's generation, so a role taken away meanwhile can't admit it
+    let admit = || async {
+        Ok::<_, XrpcError>(match &row.policy {
+            crate::space::rows::Policy::Managed { .. } if writer != space.authority => {
+                (Some(super::space_policy::authorize_repo(app, space, &row, Some(writer), "write", None).await?), None)
+            }
+            crate::space::rows::Policy::Group(policy) if writer != space.authority => {
+                let view = crate::groups::view::GroupView::load(app, &space.authority).await?;
+                let ok = view.space_access(policy, Some(writer), crate::groups::perms::Access::Write).await?;
+                (Some(ok), Some(GroupGuard { expect: view.gen, bump: false }))
+            }
+            _ => (None, None),
+        })
     };
-    let op = |same_rev| SpaceOp::RecordWriter { writer: writer.to_string(), repo_rev, hash, managing_app, same_rev };
-    match submit_space_once(app, &space.authority, space, op(same_rev)).await? {
-        Ok(SpaceAck::Writer(seq)) => return Ok(if seq.is_some() { Notified::Sequenced } else { Notified::Noop }),
-        Ok(_) => return Err(XrpcError::internal("unexpected space ack")),
-        Err(SpaceError::SameRev) => {}
-        Err(e) => return Err(space_error(e)),
-    }
+    let op = |managing_app, same_rev| SpaceOp::RecordWriter {
+        writer: writer.to_string(),
+        repo_rev,
+        hash,
+        managing_app,
+        same_rev,
+    };
+    let mut tries = 0;
+    let (managing_app, guard) = loop {
+        let (managing_app, guard) = admit().await?;
+        match submit_space_once_with(app, &space.authority, space, op(managing_app, same_rev), guard).await? {
+            Ok(SpaceAck::Writer(seq)) => return Ok(if seq.is_some() { Notified::Sequenced } else { Notified::Noop }),
+            Ok(_) => return Err(XrpcError::internal("unexpected space ack")),
+            Err(SpaceError::SameRev) => break (managing_app, guard),
+            Err(SpaceError::Stale) if tries < GROUP_TRIES => tries += 1,
+            Err(e) => return Err(space_error(e)),
+        }
+    };
     // every same-rev forward sends each syncer to a full getRepo, and a
     // writer's host could make up hashes for free: the cap bounds even the
     // checks, and only a hash the writer's host signs is sequenced
@@ -2240,7 +2369,7 @@ pub(super) async fn process_notify_write(
         tracing::info!(space = %log_id, "same-rev notify not confirmed by the writer's host, dropped: {e}");
         return Ok(Notified::SameRevUnverified);
     }
-    match submit_space_once(app, &space.authority, space, op(SameRev::Sequence)).await? {
+    match submit_space_once_with(app, &space.authority, space, op(managing_app, SameRev::Sequence), guard).await? {
         Ok(SpaceAck::Writer(seq)) => Ok(if seq.is_some() { Notified::Sequenced } else { Notified::Noop }),
         Ok(_) => Err(XrpcError::internal("unexpected space ack")),
         Err(e) => Err(space_error(e)),
@@ -2456,6 +2585,37 @@ async fn list_writers(State(app): AppState, headers: HeaderMap, Query(q): Query<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stale refusal reruns the whole closure, five tries at most; any
+    /// other answer ends it.
+    #[tokio::test]
+    async fn group_retry_reruns_stale_tries() {
+        let stale = || space_error(SpaceError::Stale);
+        let mut n = 0;
+        let r = with_group_retry(|| {
+            n += 1;
+            let r = if n < GROUP_TRIES { Err(stale()) } else { Ok(n) };
+            async move { r }
+        })
+        .await;
+        assert_eq!(r.ok(), Some(GROUP_TRIES));
+        let mut n = 0;
+        let e = with_group_retry(|| {
+            n += 1;
+            async { Err::<(), _>(stale()) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!((n, e.status, e.error.as_str()), (GROUP_TRIES, StatusCode::SERVICE_UNAVAILABLE, "Unavailable"));
+        let mut n = 0;
+        let e = with_group_retry(|| {
+            n += 1;
+            async { Err::<(), _>(space_error(SpaceError::SpaceNotFound)) }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!((n, e.error.as_str()), (1, "SpaceNotFound"));
+    }
 
     #[test]
     fn list_writers_cursors_compare_as_strings() {

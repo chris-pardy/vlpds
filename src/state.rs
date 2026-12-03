@@ -224,9 +224,11 @@ pub const SPACE_DELETED_FAMILY: &[u8] = b"sD/";
 pub const SPACE_REMOVED_FAMILY: &[u8] = b"sX/";
 pub const SPACE_REG_FAMILY: &[u8] = b"sG/";
 pub const SPACE_NOTICE_FAMILY: &[u8] = b"sE/";
+/// One row per account, [`space_group_gen_key`]: the group generation.
+pub const SPACE_GROUP_GEN_FAMILY: &[u8] = b"sV/";
 
 /// Every Spaces family: rows that must never reach a firehose frame.
-pub const SPACE_FAMILIES: [&[u8]; 16] = [
+pub const SPACE_FAMILIES: [&[u8]; 17] = [
     SPACE_HEAD_FAMILY,
     SPACE_RECORD_FAMILY,
     SPACE_OPLOG_FAMILY,
@@ -243,6 +245,7 @@ pub const SPACE_FAMILIES: [&[u8]; 16] = [
     SPACE_REMOVED_FAMILY,
     SPACE_REG_FAMILY,
     SPACE_NOTICE_FAMILY,
+    SPACE_GROUP_GEN_FAMILY,
 ];
 
 /// Why an account is listed under a space URI in `sL/`.
@@ -406,6 +409,14 @@ pub fn space_notify_key(authority: &str, sid: &SpaceId, service: &str) -> Vec<u8
 /// A notifySpaceDeleted to `service` that a send couldn't deliver.
 pub fn space_deleted_key(authority: &str, sid: &SpaceId, service: &str) -> Vec<u8> {
     keyed(authority, SPACE_DELETED_FAMILY, &[authority.as_bytes(), b"\0", sid, service.as_bytes()])
+}
+
+/// `sV/{did}\0`: the account's group generation (`crate::space::repo::GroupGuard`),
+/// a big-endian u64; absent is 0. Per account, not per space, so it is the
+/// family's whole prefix for the account ([`space_did_prefix`]): an account
+/// deletion's sweep of [`SPACE_FAMILIES`] takes it, a space's doesn't.
+pub fn space_group_gen_key(did: &str) -> Vec<u8> {
+    space_did_prefix(SPACE_GROUP_GEN_FAMILY, did)
 }
 
 /// The CID is in its string form, as in `b/`, so listBlobs pages in the

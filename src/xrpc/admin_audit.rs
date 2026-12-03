@@ -34,6 +34,7 @@ pub const AUDITED: &[(&str, &[&str])] = &[
     ("vlpds.admin.clearLockout", &["lockout.clear"]),
     ("vlpds.admin.createAccount", &["account.create"]),
     ("vlpds.admin.createCase", &["case.create"]),
+    ("vlpds.admin.createGroup", &["group.create"]),
     ("vlpds.admin.ensureRecoveryKey", &["plc.recovery_key"]),
     ("vlpds.admin.kickSubscriber", &["firehose.kick"]),
     ("vlpds.admin.mergeShards", &["shard.merge"]),

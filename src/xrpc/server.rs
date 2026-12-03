@@ -1418,6 +1418,9 @@ async fn describe_server(State(app): AppState) -> Json<J> {
         // the lexicon)
         out["spacesAlpha"] = json!(true);
     }
+    if app.config.groups {
+        vl.insert("groups".into(), json!(true));
+    }
     if app.config.controlled_accounts {
         vl.insert("controlledAccounts".into(), json!(true));
     }
@@ -1453,6 +1456,10 @@ pub(super) struct CreateAccountIn {
     /// Genesis records (path, cid, bytes), e.g. a controlled account's profile.
     #[serde(skip)]
     pub genesis: Vec<(String, Cid, Bytes)>,
+    /// A group's founder (`--groups`): the account is a group, created with
+    /// no password and no email (src/groups).
+    #[serde(skip)]
+    pub group: Option<String>,
 }
 
 /// Account flag: the DID was migrated in, so its document is not ours to
@@ -1555,9 +1562,10 @@ async fn create_account_checked(
     }
     let federated = inp.federated.clone();
     let controllers = inp.controllers.clone();
-    // only a provider signup or a controlled account has no password; an
-    // empty one is none at all
-    let no_password = federated.is_some() || controllers.is_some();
+    let group = inp.group.clone();
+    // only a provider signup, a controlled account or a group has no
+    // password; an empty one is none at all
+    let no_password = federated.is_some() || controllers.is_some() || group.is_some();
     let password = match inp.password {
         _ if no_password => String::new(),
         Some(p) if !p.trim().is_empty() => p,
@@ -1574,8 +1582,9 @@ async fn create_account_checked(
     }
     // the request's spelling, echoed in "Email already taken" as the reference does
     let email_input = inp.email.as_deref().map(str::trim).unwrap_or_default().to_string();
-    // a controlled account has none: its mail goes to a controller
-    let email = match controllers.is_some() {
+    // a controlled account has none: its mail goes to a controller; a
+    // group has none either
+    let email = match controllers.is_some() || group.is_some() {
         true => None,
         false => {
             if email_input.is_empty() {
@@ -1757,6 +1766,10 @@ async fn create_account_checked(
     };
     acct.password_hash = password_hash.expect("checked with the signing key");
     set_extra(&mut acct, "totpEnabled", json!(false));
+    if let Some(founder) = &group {
+        let marker = crate::groups::marker(founder, &acct.created_at);
+        set_extra(&mut acct, crate::groups::GROUP, marker);
+    }
     if let Some(code) = &invite {
         set_extra(&mut acct, "invitedBy", json!(code));
     }

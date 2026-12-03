@@ -27,11 +27,17 @@ use unicode_segmentation::UnicodeSegmentation;
 use vlatproto::cbor::{JsonValue, Value};
 use vlatproto::syntax;
 
-static BUNDLE: LazyLock<Lexicons> = LazyLock::new(|| {
-    let docs: HashMap<String, J> =
-        serde_json::from_str(include_str!("../lexicons/bundle.json")).expect("bundled lexicons");
-    Lexicons::compile(docs.iter().map(|(k, d)| (k.as_str(), d)), None)
-});
+static DOCS: LazyLock<HashMap<String, J>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../lexicons/bundle.json")).expect("bundled lexicons"));
+
+static BUNDLE: LazyLock<Lexicons> =
+    LazyLock::new(|| Lexicons::compile(DOCS.iter().map(|(k, d)| (k.as_str(), d)), None));
+
+/// A bundled lexicon document as published, e.g. the `org.atgrp.*`
+/// permission sets and space types (resolved locally, never fetched).
+pub fn bundled(nsid: &str) -> Option<&'static J> {
+    DOCS.get(nsid)
+}
 
 /// `Some("valid" | "unknown")`, or `None` when skipped (`validate: false`).
 pub type ValidationStatus = Option<&'static str>;
@@ -1415,6 +1421,30 @@ mod tests {
         let bad = Value::from_json(&serde_json::json!({"$type": "app.bsky.feed.post", "createdAt": "x"})).unwrap();
         assert!(validate_record("app.bsky.feed.post", "3jui7kd54zh2y", &bad, None, None).is_err());
         assert!(validate_record("app.bsky.actor.profile", "3jui7kd54zh2y", &rec, None, None).is_err());
+    }
+
+    #[test]
+    fn bundled_groups_lexicons() {
+        // records validate; space types and permission sets are kept as published
+        let role = Value::from_json(&serde_json::json!({
+            "$type": "org.atgrp.role", "displayName": "Mods", "permissions": ["include:org.atgrp.authModerate"],
+            "createdAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(validate_record("org.atgrp.role", "mods", &role, None, None), Ok(Some("valid")));
+        assert!(BUNDLE.records.contains_key("com.atproto.label.record"));
+        for (nsid, ty) in [
+            ("org.atgrp.meta", "space"),
+            ("org.atgrp.members", "space"),
+            ("org.atgrp.inbox", "space"),
+            ("org.atgrp.authManageAdmin", "permission-set"),
+            ("org.atgrp.authParticipate", "permission-set"),
+            ("org.atgrp.policy", "object"),
+        ] {
+            assert_eq!(bundled(nsid).unwrap()["defs"]["main"]["type"], ty, "{nsid}");
+        }
+        assert!(space_declaration("org.atgrp.members", bundled("org.atgrp.members").unwrap()).is_ok());
+        assert!(BUNDLE.methods.contains_key("org.atgrp.requestJoin"));
     }
 
     #[test]

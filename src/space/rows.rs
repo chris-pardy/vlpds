@@ -195,6 +195,17 @@ pub fn blob_ref_rev(v: &[u8]) -> Tid {
     Tid(v.get(..8).map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap())))
 }
 
+/// `sV`: an account's group generation, big-endian. Its key is absent
+/// until the first bump, which reads as 0.
+pub fn encode_group_gen(gen: u64) -> Bytes {
+    Bytes::copy_from_slice(&gen.to_be_bytes())
+}
+
+pub fn decode_group_gen(v: &[u8]) -> anyhow::Result<u64> {
+    let b: [u8; 8] = v.try_into().map_err(|_| anyhow::anyhow!("group generation row of {} bytes", v.len()))?;
+    Ok(u64::from_be_bytes(b))
+}
+
 /// `sP`: the newest write of a (repo, space) its authority hasn't
 /// acknowledged yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,6 +412,12 @@ pub enum Policy {
     },
     #[serde(rename = "com.atproto.managedspace.policy", rename_all = "camelCase")]
     Managed { managing_app: String, publish_policy: bool },
+    /// A group's space (`--groups`, src/groups): access by the members'
+    /// roles, read from the group's own records. Normalized by
+    /// [`crate::groups::model::GroupPolicy::from_lex`] (which needs the
+    /// group's roles), never by [`Policy::from_lex`].
+    #[serde(rename = "org.atgrp.policy")]
+    Group(crate::groups::model::GroupPolicy),
 }
 
 pub const PERSONALSPACE: &str = "com.atproto.personalspace.policy";
@@ -471,6 +488,7 @@ impl Policy {
             Policy::Personal => PERSONALSPACE,
             Policy::Member { .. } => MEMBERSPACE,
             Policy::Managed { .. } => MANAGEDSPACE,
+            Policy::Group(_) => crate::groups::model::ATGRP_POLICY,
         }
     }
 
@@ -482,11 +500,21 @@ impl Policy {
     /// Reference `isPublicRead`: only then is a credential minted without a
     /// delegation token saying who the user is.
     pub fn public_read(&self) -> bool {
-        matches!(self, Policy::Member { public_read: true, .. })
+        match self {
+            Policy::Member { public_read, .. } => *public_read,
+            Policy::Group(g) => g.public_read(),
+            _ => false,
+        }
     }
 
     pub fn publishes_policy(&self) -> bool {
-        matches!(self, Policy::Member { publish_policy: true, .. } | Policy::Managed { publish_policy: true, .. })
+        // a group's policy is always published (spec: so members can read it)
+        matches!(
+            self,
+            Policy::Member { publish_policy: true, .. }
+                | Policy::Managed { publish_policy: true, .. }
+                | Policy::Group(_)
+        )
     }
 
     pub fn publishes_members(&self) -> bool {
@@ -560,7 +588,11 @@ fn legacy_policy(read: LegacyPolicy, write: LegacyPolicy, apps: LegacyAppAccess)
 fn legacy_config(p: &Policy) -> (LegacyPolicy, LegacyPolicy, LegacyAppAccess) {
     let side = |public: bool| if public { LegacyPolicy::Public } else { LegacyPolicy::MemberList };
     match p {
-        Policy::Personal => (LegacyPolicy::MemberList, LegacyPolicy::MemberList, LegacyAppAccess::Open),
+        // a build without groups reads a group space as closed to all but
+        // the authority (it has no member list)
+        Policy::Personal | Policy::Group(_) => {
+            (LegacyPolicy::MemberList, LegacyPolicy::MemberList, LegacyAppAccess::Open)
+        }
         Policy::Member { public_read, public_write, allowed_apps, .. } => (
             side(*public_read),
             side(*public_write),

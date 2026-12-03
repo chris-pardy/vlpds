@@ -783,6 +783,11 @@ struct Args {
     /// MethodNotImplemented.
     #[arg(long, env = "VLPDS_SPACES")]
     spaces: bool,
+    /// Atmosphere Groups (atmospheregroups.org): host group accounts, whose
+    /// members act as the group through OAuth limited by their roles, and
+    /// serve the org.atgrp.* methods for them. Needs --spaces.
+    #[arg(long, env = "VLPDS_GROUPS", requires = "spaces")]
+    groups: bool,
     /// Most records one account's repo in one space may hold (--spaces).
     /// getRepo exports a space repo as a CAR with one index block, about
     /// 60 bytes per record.
@@ -1669,6 +1674,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         rate_limits_enabled: !args.no_rate_limits,
         resolve_lexicons: args.resolve_lexicons.then_some(vlpds::lexicon::RESOLVE_TIMEOUT),
         spaces: args.spaces,
+        groups: args.groups,
         space_repo_max_records: args.space_repo_max_records.max(1),
         space_oplog_retention: match args.space_oplog_retention.as_str() {
             "off" | "none" => None,
