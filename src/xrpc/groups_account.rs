@@ -22,6 +22,12 @@
 //! through `GroupView` on the caller's node, so on a cluster they show only
 //! the groups whose shards it holds, as the OAuth chooser does.
 //!
+//! The group's sessions and app passwords: a member lists and ends
+//! their own OAuth sessions as the group and makes, lists and revokes app
+//! passwords for it, each acting for them (`apppass/` rows of the group,
+//! whose `member` names them; `Credentials::AppPassword::group`); a member
+//! whose roles hold `authManageAdmin` sees and ends everyone's.
+//!
 //! Storage (private): `_invites:{invitee}` / `g:{group}`, a hint that
 //! `group` wrote an invite in `invitee`'s inbox, checked against the
 //! group's records whenever it is read and dropped once none is live.
@@ -61,11 +67,16 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/xrpc/vlpds.groups.leave", post(leave_group))
         .route("/xrpc/vlpds.groups.listMyInvites", get(list_my_invites))
         .route("/xrpc/vlpds.groups.createInbox", post(create_inbox))
+        .route("/xrpc/vlpds.groups.listSessions", get(list_sessions))
+        .route("/xrpc/vlpds.groups.revokeSession", post(revoke_session))
+        .route("/xrpc/vlpds.groups.createAppPassword", post(create_app_password))
+        .route("/xrpc/vlpds.groups.listAppPasswords", get(list_app_passwords))
+        .route("/xrpc/vlpds.groups.revokeAppPassword", post(revoke_app_password))
 }
 
 /// The methods that name a `group` (the query of a GET, the body of a
 /// POST) and run where the group's shard is.
-pub const GROUP_ROUTED: [&str; 14] = [
+pub const GROUP_ROUTED: [&str; 19] = [
     "vlpds.groups.getGroup",
     "vlpds.groups.putMember",
     "vlpds.groups.removeMember",
@@ -80,6 +91,11 @@ pub const GROUP_ROUTED: [&str; 14] = [
     "vlpds.groups.join",
     "vlpds.groups.cancelJoinRequest",
     "vlpds.groups.leave",
+    "vlpds.groups.listSessions",
+    "vlpds.groups.revokeSession",
+    "vlpds.groups.createAppPassword",
+    "vlpds.groups.listAppPasswords",
+    "vlpds.groups.revokeAppPassword",
 ];
 
 /// The permission sets a role's permissions are picked from: the bundled
@@ -731,6 +747,217 @@ async fn leave_group(State(app): AppState, Auth(creds): Auth, Json(inp): Json<Gr
     crate::ratelimit::check_space_write(Some(&me), crate::ratelimit::DELETE_POINTS)?;
     join::leave_group(&app, &me, &inp.group).await?;
     follow_now(&app, &inp.group).await;
+    Ok(Json(json!({})))
+}
+
+// --- the group's sessions and app passwords ---
+
+/// The most app passwords a group holds, as the reference group host caps
+/// them (and a PDS an account's).
+pub const APP_PASSWORDS_AT_MOST: usize = 25;
+
+/// `me` is a member of `group` (live, here): whether their roles configure
+/// it (`authManageAdmin`), so they see and end everyone's sessions and app
+/// passwords as it, not only their own.
+async fn session_standing(app: &App, group: &str, me: &str) -> XResult<bool> {
+    let view = group_view(app, group).await?;
+    let held = view.held(me).await?.ok_or_else(|| forbidden("Only the group's members sign apps in to it"))?;
+    Ok(super::groups_admin::configures(group, &held))
+}
+
+fn not_found(message: &str) -> XrpcError {
+    XrpcError::bad("NotFound", message)
+}
+
+/// The group's live sessions (OAuth, and its app passwords' legacy ones),
+/// each with the member it acts for: everyone's, or `only` that member's.
+async fn group_sessions(app: &App, group: &str, only: Option<&str>) -> XResult<Vec<J>> {
+    let now = crate::oauth::util::now_secs();
+    let ms = |t: i64| (t.max(0) as u64) * 1000;
+    let mut out = Vec::new();
+    for s in crate::oauth::store::list_sessions(app, group).await.map_err(|e| XrpcError::internal(e.description))? {
+        let Some(member) = s.member.clone() else { continue };
+        if (s.expires_at > 0 && s.expires_at < now) || only.is_some_and(|m| m != member) {
+            continue;
+        }
+        out.push(json!({
+            "id": format!("oauth:{}", s.id),
+            "kind": "oauth",
+            "clientId": s.client_id,
+            "scope": s.scope,
+            "member": member,
+            "signedInAt": ms(s.created_at),
+            "refreshedAt": ms(s.updated_at),
+            "expiresAt": (s.expires_at > 0).then(|| ms(s.expires_at)),
+        }));
+    }
+    for s in super::server::legacy_sessions(app, group).await? {
+        let Some(member) = s["member"].as_str() else { continue };
+        if only.is_some_and(|m| m != member) {
+            continue;
+        }
+        out.push(json!({
+            "id": s["id"],
+            "kind": "appPassword",
+            "appPassword": s["appPassword"],
+            "member": member,
+            "signedInAt": s["signedInAt"],
+            "refreshedAt": s["refreshedAt"],
+            "expiresAt": s["expiresAt"],
+        }));
+    }
+    out.sort_by_key(|j| std::cmp::Reverse(j["refreshedAt"].as_u64()));
+    for s in &mut out {
+        let did = s["member"].as_str().unwrap_or_default().to_string();
+        s["handle"] = json!(handle_of(app, &did).await);
+    }
+    Ok(out)
+}
+
+/// vlpds.groups.listSessions: the apps signed in to the group, over OAuth
+/// or with one of its app passwords: the caller's own, or everyone's for
+/// a member who configures it.
+async fn list_sessions(State(app): AppState, Auth(creds): Auth, Query(q): Query<GroupQ>) -> XResult<Json<J>> {
+    let me = me(&app, &creds)?;
+    let all = session_standing(&app, &q.group, &me).await?;
+    let sessions = group_sessions(&app, &q.group, (!all).then_some(me.as_str())).await?;
+    Ok(Json(json!({"sessions": sessions, "all": all})))
+}
+
+#[derive(Deserialize)]
+struct SessionIn {
+    group: String,
+    /// A listSessions `id`.
+    id: String,
+}
+
+/// vlpds.groups.revokeSession: ends one of the group's sessions, the
+/// caller's own or (configuring it) anyone's. An app password's session
+/// ends alone; the app password stays.
+async fn revoke_session(State(app): AppState, Auth(creds): Auth, Json(inp): Json<SessionIn>) -> XResult<Json<J>> {
+    let me = me(&app, &creds)?;
+    let all = session_standing(&app, &inp.group, &me).await?;
+    let whose = |member: Option<&str>| match member {
+        Some(m) if all || m == me => Ok(()),
+        Some(_) => Err(forbidden("Only a member who manages the group ends others' sessions")),
+        None => Err(not_found("No such session of this group")),
+    };
+    if let Some(id) = inp.id.strip_prefix("oauth:") {
+        let s = crate::oauth::store::get_session(&app, &inp.group, id)
+            .await
+            .map_err(|e| XrpcError::internal(e.description))?;
+        whose(s.as_ref().and_then(|s| s.member.as_deref()))?;
+        crate::oauth::store::delete_session(&app, &inp.group, id)
+            .await
+            .map_err(|e| XrpcError::internal(e.description))?;
+    } else if let Some(family) = inp.id.strip_prefix("legacy:") {
+        let found = super::server::legacy_sessions(&app, &inp.group).await?.into_iter().find(|s| s["id"] == inp.id);
+        whose(found.as_ref().and_then(|s| s["member"].as_str()))?;
+        super::server::revoke_legacy_family(&app, &inp.group, family).await?;
+    } else {
+        return Err(not_found("No such session of this group"));
+    }
+    Ok(Json(json!({})))
+}
+
+#[derive(Deserialize)]
+struct AppPasswordIn {
+    group: String,
+    name: String,
+    #[serde(default)]
+    privileged: bool,
+    /// OAuth scopes the password's sessions are held to, beside the
+    /// member's roles (as `com.atproto.server.createAppPassword`'s).
+    scopes: Option<String>,
+}
+
+/// vlpds.groups.createAppPassword: an app password for the group, which
+/// the caller makes and which acts for them: a session signed in with it
+/// (`createSession` with the group's handle) may do what their roles allow
+/// at each request, and its scopes, if it has any. It is never full
+/// access, and it ends with their membership. The password is in the
+/// answer and nowhere else.
+async fn create_app_password(
+    State(app): AppState,
+    Auth(creds): Auth,
+    Json(inp): Json<AppPasswordIn>,
+) -> XResult<Json<J>> {
+    let me = me(&app, &creds)?;
+    session_standing(&app, &inp.group, &me).await?;
+    let name = inp.name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.contains('\0') {
+        return Err(XrpcError::bad("InvalidName", "An app password's name is 1 to 64 characters"));
+    }
+    let scopes = super::server::app_password_scopes(inp.scopes.as_deref())?;
+    let too_many =
+        XrpcError::bad("TooManyAppPasswords", format!("A group holds {APP_PASSWORDS_AT_MOST} app passwords at most"));
+    let out = super::server::store_app_password(
+        &app,
+        &inp.group,
+        name,
+        inp.privileged,
+        scopes.as_deref(),
+        Some(&me),
+        Some((APP_PASSWORDS_AT_MOST, too_many)),
+    )
+    .await?
+    .ok_or_else(|| XrpcError::bad("DuplicateName", "The group has an app password by that name"))?;
+    Ok(Json(out))
+}
+
+/// vlpds.groups.listAppPasswords: the group's app passwords (never the
+/// passwords): the caller's, or everyone's for a member who configures it,
+/// each with whom it acts for.
+async fn list_app_passwords(State(app): AppState, Auth(creds): Auth, Query(q): Query<GroupQ>) -> XResult<Json<J>> {
+    let me = me(&app, &creds)?;
+    let all = session_standing(&app, &q.group, &me).await?;
+    let mut out = Vec::new();
+    for (_, v) in super::server::scan_private(&app, &q.group, "apppass/").await? {
+        let Ok(m) = serde_json::from_slice::<J>(&v) else { continue };
+        let Some(member) = m["member"].as_str() else { continue };
+        if !all && member != me {
+            continue;
+        }
+        let mut p = json!({
+            "name": m["name"],
+            "member": member,
+            "handle": handle_of(&app, member).await,
+            "createdAt": m["createdAt"],
+            "privileged": m["privileged"].as_bool().unwrap_or(false),
+        });
+        if let Some(s) = m["scopes"].as_str() {
+            p["scopes"] = json!(s);
+        }
+        out.push(p);
+    }
+    out.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
+    Ok(Json(json!({"passwords": out, "all": all})))
+}
+
+#[derive(Deserialize)]
+struct AppPasswordNameIn {
+    group: String,
+    name: String,
+}
+
+/// vlpds.groups.revokeAppPassword: revokes one of the group's app
+/// passwords, and ends every session signed in with it: the caller's own,
+/// or anyone's for a member who configures the group.
+async fn revoke_app_password(
+    State(app): AppState,
+    Auth(creds): Auth,
+    Json(inp): Json<AppPasswordNameIn>,
+) -> XResult<Json<J>> {
+    let me = me(&app, &creds)?;
+    let all = session_standing(&app, &inp.group, &me).await?;
+    let name = inp.name.trim();
+    let meta = super::server::get_json::<J>(&app, &inp.group, &format!("apppass/{name}")).await?;
+    let member =
+        meta.as_ref().and_then(|m| m["member"].as_str()).ok_or_else(|| not_found("No app password by that name"))?;
+    if !all && member != me {
+        return Err(forbidden("Only a member who manages the group revokes others' app passwords"));
+    }
+    super::server::remove_app_password(&app, &inp.group, name).await?;
     Ok(Json(json!({})))
 }
 

@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from 'react'
-import { Confirm, DomainAffix, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
+import { Confirm, CopyText, DomainAffix, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
 import { domainOf } from '../../lib/domains'
 import { fmtTime, short } from '../../lib/format'
 import {
+  appPasswordAccess,
   assigns,
   expiryIn,
   inviteKey,
@@ -10,10 +11,13 @@ import {
   joinPolicyLabel,
   permissionLabel,
   roleName,
+  sessionApp,
   splitPermissions,
   validRoleId,
   who,
   type Group,
+  type GroupAppPassword,
+  type GroupSession,
   type Invite,
   type JoinPolicy,
   type JoinRequest,
@@ -347,6 +351,7 @@ export function GroupPage({ did }: { did: string }) {
       {d.members && <Members g={d} reload={g.reload} />}
       {d.can.requests && <Requests g={d} reload={g.reload} />}
       {d.can.invite && <Invites g={d} />}
+      {d.member && <Apps g={d} />}
       {d.roles && <Roles g={d} reload={g.reload} />}
       {(d.can.about || d.can.config) && <Settings g={d} reload={g.reload} />}
     </>
@@ -735,6 +740,206 @@ function Invites({ g }: { g: Group }) {
             </button>
           </div>
         </form>
+      </Panel>
+    </>
+  )
+}
+
+// ---------------------------------------------------------------- apps signed in as the group
+
+/**
+ * The apps signed in to the group (over OAuth, or with one of its app passwords), and its app
+ * passwords: the member's own, or everyone's for a member who manages the group. Each acts for the
+ * member who signed it in or made it, as far as their roles go at each request, and stops when they
+ * leave.
+ */
+function Apps({ g }: { g: Group }) {
+  const sessions = useLoad<{ sessions: GroupSession[]; all: boolean }>(() => acall('vlpds.groups.listSessions', { params: { group: g.did } }), [g.did])
+  const passwords = useLoad<{ passwords: GroupAppPassword[]; all: boolean }>(() => acall('vlpds.groups.listAppPasswords', { params: { group: g.did } }), [g.did])
+  const [name, setName] = useState('')
+  const [custom, setCustom] = useState(false)
+  const [scopes, setScopes] = useState('')
+  const [privileged, setPrivileged] = useState(false)
+  const [created, setCreated] = useState<{ name: string; password: string }>()
+  const [revoking, setRevoking] = useState<GroupAppPassword>()
+  const create = useAction(async () => {
+    const body = { group: g.did, name: name.trim(), privileged, ...(custom && scopes.trim() ? { scopes: scopes.trim() } : {}) }
+    setCreated(await acall('vlpds.groups.createAppPassword', { body }))
+    setName('')
+    setCustom(false)
+    setScopes('')
+    setPrivileged(false)
+    passwords.reload()
+  })
+  const end = useAction(async (s: GroupSession) => {
+    await acall('vlpds.groups.revokeSession', { body: { group: g.did, id: s.id } })
+    sessions.reload()
+  })
+  const revoke = useAction(async (p: GroupAppPassword) => {
+    await acall('vlpds.groups.revokeAppPassword', { body: { group: g.did, name: p.name } })
+    setRevoking(undefined)
+    passwords.reload()
+    sessions.reload()
+  })
+  const all = sessions.data?.all ?? passwords.data?.all ?? false
+  const ss = sessions.data?.sessions ?? []
+  const pws = passwords.data?.passwords ?? []
+  const whose = all ? "Everyone's in the group, as you manage it." : 'Yours. A member who manages the group sees everyone’s.'
+  return (
+    <>
+      <Panel title="Apps signed in as the group" desc={`Apps acting as @${g.handle} for a member, as far as that member's roles go. ${whose}`} flush={ss.length > 0} id="group-sessions">
+        <ErrorNotice error={sessions.error || end.error} />
+        {sessions.loading && !sessions.data ? (
+          <Loading />
+        ) : ss.length === 0 ? (
+          <Empty title="No apps signed in">Sign an app in as the group by choosing it when the app asks you to sign in, or with an app password below.</Empty>
+        ) : (
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>App</th>
+                  {all && <th>For</th>}
+                  <th className="hide-sm">Last used</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {ss.map((s) => (
+                  <tr key={s.id}>
+                    <td className="break">
+                      <b>{sessionApp(s)}</b>
+                      <div className="small muted">Signed in {fmtTime(s.signedInAt)}</div>
+                    </td>
+                    {all && (
+                      <td className="break">
+                        <Person p={s} />
+                      </td>
+                    )}
+                    <td className="hide-sm nowrap">{fmtTime(s.refreshedAt)}</td>
+                    <td className="num">
+                      <button type="button" className="btn sm danger" disabled={end.busy} onClick={() => end.run(s)}>
+                        Sign out
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      <Panel
+        title="Group app passwords"
+        desc={`For apps that sign in with a password instead of OAuth: the app signs in with @${g.handle} and the password, and acts for you. It's never full access, and it stops working when you leave the group.`}
+        id="group-app-passwords"
+      >
+        {created && (
+          <Notice kind="ok">
+            <p>
+              <b>{created.name}</b> created. Copy it now: it won't be shown again.
+            </p>
+            <div className="password-once">
+              <CopyText text={created.password} />
+            </div>
+            <button type="button" className="btn sm" onClick={() => setCreated(undefined)}>
+              Done
+            </button>
+          </Notice>
+        )}
+        <ErrorNotice error={passwords.error || revoke.error} />
+        {passwords.loading && !passwords.data ? (
+          <Loading />
+        ) : pws.length === 0 ? (
+          <Empty title="No app passwords" />
+        ) : (
+          <div className="table-wrap" style={{ margin: '0 -18px 16px' }}>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  {all && <th>For</th>}
+                  <th className="hide-sm">Access</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {pws.map((p) => (
+                  <tr key={p.name}>
+                    <td className="break">
+                      <b>{p.name}</b>
+                      <div className="small muted">Created {fmtTime(p.createdAt)}</div>
+                    </td>
+                    {all && (
+                      <td className="break">
+                        <Person p={p} />
+                      </td>
+                    )}
+                    <td className="hide-sm" title={p.scopes}>
+                      {appPasswordAccess(p)}
+                    </td>
+                    <td className="num">
+                      <button type="button" className="btn sm danger" onClick={() => setRevoking(p)}>
+                        Revoke
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <ErrorNotice error={create.error} />
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            setCreated(undefined)
+            void create.run()
+          }}
+          className="stack"
+        >
+          <Field label="New app password name">
+            <input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. The club's posting bot" maxLength={64} required />
+          </Field>
+          <label className="check">
+            <input type="checkbox" checked={custom} onChange={(e) => setCustom(e.target.checked)} />
+            <span>Allow less than my roles do</span>
+          </label>
+          {custom && (
+            <Field
+              label="Permissions"
+              hint={
+                <>
+                  Space-separated OAuth scopes, e.g. <span className="mono">repo:app.bsky.feed.post blob:image/*</span>. The app gets these only where your roles allow them too.
+                </>
+              }
+            >
+              <textarea className="mono" value={scopes} onChange={(e) => setScopes(e.target.value)} rows={3} required maxLength={2048} />
+            </Field>
+          )}
+          <label className="check">
+            <input type="checkbox" checked={privileged} onChange={(e) => setPrivileged(e.target.checked)} />
+            <span>Allow access to direct messages</span>
+          </label>
+          <div className="row end">
+            <button className="btn primary" disabled={create.busy}>
+              {create.busy && <Spinner />}
+              Create password
+            </button>
+          </div>
+        </form>
+        <Confirm
+          open={!!revoking}
+          title="Revoke this app password?"
+          action="Revoke"
+          danger
+          busy={revoke.busy}
+          onConfirm={() => revoking && revoke.run(revoking)}
+          onClose={() => setRevoking(undefined)}
+        >
+          <ErrorNotice error={revoke.error} />
+          Apps signed in with <b>{revoking?.name}</b> stop working at once.
+        </Confirm>
       </Panel>
     </>
   )

@@ -356,7 +356,7 @@ async fn create_controlled_session(
         Caller::RemoteOwner(did) => (did.clone(), None),
         Caller::Remote(did) => {
             let scopes = super::server::app_password_scopes(inp.scopes.as_deref())?;
-            let ap = super::server::AppPassRef { name: "controller".into(), privileged: false, scopes };
+            let ap = super::server::AppPassRef { name: "controller".into(), privileged: false, scopes, member: None };
             (did.clone(), Some(ap))
         }
     };

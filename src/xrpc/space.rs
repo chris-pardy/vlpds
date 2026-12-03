@@ -1653,7 +1653,14 @@ async fn list_spaces(State(app): AppState, Auth(creds): Auth, Query(q): Query<Li
         authority: q.space_did.as_deref().unwrap_or("*"),
         skey: "*",
     };
-    creds.need_space(&target, SpaceAccess::ReadSelf)?;
+    // a group's session (--groups): each space shows only when the token's
+    // scope and the member's roles now read it (vivarium), so no one learns
+    // from it of a space kept from them (`unlisted`, say); a member's
+    // narrowed scope seldom covers the whole filter
+    let group = creds.group().is_some();
+    if !group {
+        creds.need_space(&target, SpaceAccess::ReadSelf)?;
+    }
     super::authn::check_space_read_account(&creds)?;
     let did = creds.user_did()?.to_string();
     let p = app.partition(&did)?;
@@ -1665,6 +1672,13 @@ async fn list_spaces(State(app): AppState, Auth(creds): Auth, Query(q): Query<Li
     }
     let mut spaces = Vec::with_capacity(page.len());
     for uri in &page {
+        if group {
+            let Some(u) = vlatproto::syntax::parse_space_uri(uri) else { continue };
+            let t = SpaceTarget { space_type: u.space_type, authority: u.authority, skey: u.skey };
+            if !creds.allows_space(&t, SpaceAccess::ReadSelf) {
+                continue;
+            }
+        }
         spaces.push(space_view(&app, &p, &did, uri).await?);
     }
     let mut out = json!({"spaces": spaces});

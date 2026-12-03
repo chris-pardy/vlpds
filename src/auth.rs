@@ -104,6 +104,10 @@ pub struct Claims {
     /// vlpds: a scoped app password's OAuth scopes, on its access tokens.
     #[serde(default, rename = "appPassScope", skip_serializing_if = "Option::is_none")]
     pub app_pass_scope: Option<String>,
+    /// vlpds (`--groups`): on the access tokens of a group's app password,
+    /// the member it acts for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 impl Jwt {
@@ -132,6 +136,22 @@ impl Jwt {
         typ: &str,
         jti: Option<&str>,
     ) -> String {
+        self.issue_for_member(did, scope, app_pass_scope, None, ttl_secs, typ, jti)
+    }
+
+    /// [`Jwt::issue_scoped`], naming the `member` a group's app password
+    /// acts for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn issue_for_member(
+        &self,
+        did: &str,
+        scope: &str,
+        app_pass_scope: Option<&str>,
+        member: Option<&str>,
+        ttl_secs: u64,
+        typ: &str,
+        jti: Option<&str>,
+    ) -> String {
         let now = vlatproto::tid::now_micros() / 1_000_000;
         let header = B64.encode(format!(r#"{{"alg":"HS256","typ":"{typ}"}}"#));
         let claims = Claims {
@@ -142,6 +162,7 @@ impl Jwt {
             exp: now + ttl_secs,
             jti: jti.map(Into::into),
             app_pass_scope: app_pass_scope.map(Into::into),
+            member: member.map(Into::into),
         };
         let payload = B64.encode(serde_json::to_vec(&claims).unwrap());
         let signing_input = format!("{header}.{payload}");

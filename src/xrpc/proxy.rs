@@ -1108,8 +1108,12 @@ async fn proxy_request_admitted(app: &App, req: Request, slot: &mut Option<InFli
     let (parts, body) = req.into_parts();
     let creds = super::authn::authenticate(app, &parts).await?;
     let did = user_did(&creds)?;
-    // the group's name, on a service that can't see what it's used for
-    creds.refuse_group()?;
+    // the group's name, on a service that can't see what it's used for:
+    // only where the app names it (as the reference group host, which has
+    // no default service), for a member who may do anything as the group
+    if creds.group().is_some() && default.is_some() {
+        creds.refuse_group()?;
+    }
 
     let target = match default {
         Some(t) => t,
@@ -1117,7 +1121,11 @@ async fn proxy_request_admitted(app: &App, req: Request, slot: &mut Option<InFli
     };
     // scopes name the AppView the client asked for, not an override
     let scope_aud = target.scope_aud();
-    creds.need_rpc(&lxm, &scope_aud)?;
+    match creds.group() {
+        // decided before (and instead of) the roles' `allows`
+        Some(_) => super::group_acting::may_speak_as_group(&creds, &lxm, &scope_aud)?,
+        None => creds.need_rpc(&lxm, &scope_aud)?,
+    }
     if matches!(creds, Credentials::AppPassword { privileged: false, .. }) && lxm_in(PRIVILEGED_METHODS, &lxm) {
         return Err(XrpcError::bad("InvalidToken", "Bad token method"));
     }

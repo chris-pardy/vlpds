@@ -295,6 +295,8 @@ pub(super) fn full_access(creds: &Credentials) -> XResult<String> {
 
 /// The reference's ACCESS_STANDARD (OAuth and scoped app passwords refused).
 pub(super) fn standard_no_oauth(creds: &Credentials) -> XResult<String> {
+    // a group's app password is never more than its member's roles
+    creds.refuse_group()?;
     match creds {
         Credentials::AppPassword { scopes: Some(_), .. } => {
             Err(err(StatusCode::FORBIDDEN, "InsufficientScope", "Scoped app passwords can't use this method"))
@@ -321,6 +323,9 @@ fn full_or_oauth_account(creds: &Credentials, attr: &str, action: &str) -> XResu
 /// `standard_no_oauth`, or OAuth or a scoped app password holding
 /// `account:{attr}?action={action}`.
 fn standard_or_oauth_account(creds: &Credentials, attr: &str, action: &str) -> XResult<String> {
+    if matches!(creds, Credentials::AppPassword { .. }) {
+        creds.refuse_group()?;
+    }
     match creds {
         Credentials::OAuth { did, .. } => creds.need_account(attr, action).map(|_| did.clone()),
         // an unscoped app password may, so the scopes alone decide
@@ -999,6 +1004,10 @@ pub(super) struct AppPassRef {
     /// refreshes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<String>,
+    /// `--groups`: a group's app password's member, whom its sessions act
+    /// for (`groups_account`); they end with the membership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1039,12 +1048,14 @@ fn issue_pair(
     app: &App,
     did: &str,
     scope: &str,
-    app_pass_scope: Option<&str>,
+    ap: Option<&AppPassRef>,
     family: &str,
     refresh_id: &str,
 ) -> (String, String) {
+    let app_pass_scope = ap.and_then(|a| a.scopes.as_deref());
+    let member = ap.and_then(|a| a.member.as_deref());
     (
-        app.jwt.issue_scoped(did, scope, app_pass_scope, ACCESS_TTL, "at+jwt", Some(family)),
+        app.jwt.issue_for_member(did, scope, app_pass_scope, member, ACCESS_TTL, "at+jwt", Some(family)),
         app.jwt.issue_with_jti(did, SCOPE_REFRESH, REFRESH_TTL, "refresh+jwt", Some(refresh_id)),
     )
 }
@@ -1133,8 +1144,8 @@ pub(super) async fn create_session_tokens_for(
     if !out.applied {
         return Err(XrpcError::auth("Credentials were revoked during sign-in"));
     }
-    let ap_scope = st.app_password.as_ref().and_then(|a| a.scopes.as_deref()).filter(|_| !takendown);
-    Ok(issue_pair(app, did, scope, ap_scope, &family, &rid))
+    let ap = st.app_password.as_ref().filter(|_| !takendown);
+    Ok(issue_pair(app, did, scope, ap, &family, &rid))
 }
 
 /// Revokes the families' access tokens.
@@ -1275,7 +1286,7 @@ pub(super) async fn legacy_sessions(app: &App, did: &str) -> XResult<Vec<J>> {
         .map(|st| {
             // the family id starts with its issue time (micros, hex)
             let started = u64::from_str_radix(st.family.get(..16).unwrap_or(""), 16).ok().map(|us| us / 1000);
-            json!({
+            let mut v = json!({
                 "id": format!("legacy:{}", st.family),
                 "kind": if st.app_password.is_some() { "appPassword" } else { "legacy" },
                 "appPassword": st.app_password.as_ref().map(|a| &a.name),
@@ -1287,7 +1298,12 @@ pub(super) async fn legacy_sessions(app: &App, did: &str) -> XResult<Vec<J>> {
                 "controller": st.controller,
                 "ip": st.ip,
                 "signedInIp": st.created_ip,
-            })
+            });
+            // a group's app password's session: whom it acts for
+            if let Some(m) = st.app_password.as_ref().and_then(|a| a.member.as_ref()) {
+                v["member"] = json!(m);
+            }
+            v
         })
         .collect();
     out.sort_by_key(|j| std::cmp::Reverse(j["refreshedAt"].as_u64()));
@@ -1318,7 +1334,8 @@ pub(super) async fn revoke_controller_sessions(app: &App, did: &str, controller:
     revoke_families(app, did, &fams).await
 }
 
-/// Legacy (non-OAuth) access JWTs. Hot path: no storage reads.
+/// Legacy (non-OAuth) access JWTs. Hot path: no storage reads (but for a
+/// group's app password, whose member's roles are read at each request).
 pub async fn verify_bearer(app: &App, token: &str) -> XResult<Credentials> {
     let c = app.jwt.verify_signature_cached(token).ok_or_else(|| invalid_token("Token could not be verified"))?;
     if c.aud != app.jwt.service_did || !c.sub.starts_with("did:") {
@@ -1331,17 +1348,23 @@ pub async fn verify_bearer(app: &App, token: &str) -> XResult<Credentials> {
         did: c.sub.clone(),
         privileged,
         scopes: c.app_pass_scope.as_deref().map(super::oauth::ScopeSet::new),
+        group: None,
     };
-    let creds = match c.scope.as_str() {
+    let mut creds = match c.scope.as_str() {
         SCOPE_APP_PASS => app_pass(false),
         SCOPE_APP_PASS_PRIVILEGED => app_pass(true),
-        _ if c.app_pass_scope.is_some() => return Err(bad_scope()),
+        _ if c.app_pass_scope.is_some() || c.member.is_some() => return Err(bad_scope()),
         SCOPE_ACCESS => Credentials::Session { did: c.sub.clone() },
         SCOPE_TAKENDOWN => Credentials::Takendown { did: c.sub.clone() },
         _ => return Err(bad_scope()),
     };
     if ctl(app, &c.sub).await?.is_revoked(c.jti.as_deref(), c.iat) {
         return Err(expired_token("Token has been revoked"));
+    }
+    // a group's app password acts for its member, as far as their roles
+    // allow now (the only legacy session a group has)
+    if let (Some(m), Credentials::AppPassword { group, .. }) = (&c.member, &mut creds) {
+        *group = Some(Arc::new(super::group_acting::app_password_actor(app, &c.sub, m).await?));
     }
     Ok(creds)
 }
@@ -2051,6 +2074,7 @@ async fn verify_app_password(app: &App, did: &str, password: &str) -> XResult<Op
         name,
         privileged: m["privileged"].as_bool().unwrap_or(false),
         scopes: m["scopes"].as_str().map(String::from),
+        member: m["member"].as_str().map(String::from),
     }))
 }
 
@@ -2206,6 +2230,14 @@ async fn create_session_inner(
         app_pass = Some(verify_app_password(app, &acct.did, &inp.password).await?.ok_or_else(invalid)?);
         step.method = "app_password";
     }
+    // a group signs in only with an app password a member made, while they
+    // are one and the group is active
+    if crate::groups::is_group(&acct) {
+        let member = app_pass.as_ref().and_then(|a| a.member.as_deref()).ok_or_else(invalid)?;
+        if !super::group_acting::member_holds(app, &acct.did, member, "").await? {
+            return Err(invalid());
+        }
+    }
     if soft_deleted && !inp.allow_takendown {
         return Err(takedown_error());
     }
@@ -2313,8 +2345,15 @@ async fn refresh_session(
     // an economy: the conditional write is what is correct across nodes
     let _g = e.lock(&did).await;
     let (st, next) = rotate_refresh(&app, &did, &rid, ip).await?;
-    let ap_scope = st.app_password.as_ref().and_then(|a| a.scopes.as_deref());
-    let (access, refresh) = issue_pair(&app, &did, access_scope(&st.app_password), ap_scope, &st.family, &next);
+    // a group's app password: its member still one, the group still active
+    if let Some(m) = st.app_password.as_ref().and_then(|a| a.member.as_deref()) {
+        if !super::group_acting::member_holds(&app, &did, m, "").await? {
+            revoke_legacy_family(&app, &did, &st.family).await?;
+            return Err(expired_token("Token has been revoked"));
+        }
+    }
+    let (access, refresh) =
+        issue_pair(&app, &did, access_scope(&st.app_password), st.app_password.as_ref(), &st.family, &next);
     let mut out = session_info(&app, &acct, shows_email(st.app_password.as_ref())).await;
     out["accessJwt"] = json!(access);
     out["refreshJwt"] = json!(refresh);
@@ -2438,27 +2477,55 @@ async fn create_app_password(
     }
     let privileged = inp.privileged.unwrap_or(false);
     let scopes = app_password_scopes(inp.scopes.as_deref())?;
-    let e = ext(&app);
-    let _g = e.lock(&did).await;
-    if app.get_private(&did, &format!("apppass/{name}")).await?.is_some() {
-        return Err(invalid_request("could not create app-specific password"));
+    let out = store_app_password(&app, &did, &name, privileged, scopes.as_deref(), None, None)
+        .await?
+        .ok_or_else(|| invalid_request("could not create app-specific password"))?;
+    Ok(Json(out))
+}
+
+/// Makes the app password `name` of `did` (None if it has one by that
+/// name): what createAppPassword answers, the password in it. `member`:
+/// a group's, which a member made and which acts for them
+/// (`groups_account`); `at_most`, how many the account may hold.
+pub(super) async fn store_app_password(
+    app: &App,
+    did: &str,
+    name: &str,
+    privileged: bool,
+    scopes: Option<&str>,
+    member: Option<&str>,
+    at_most: Option<(usize, XrpcError)>,
+) -> XResult<Option<J>> {
+    let e = ext(app);
+    let _g = e.lock(did).await;
+    if app.get_private(did, &format!("apppass/{name}")).await?.is_some() {
+        return Ok(None);
+    }
+    if let Some((max, refusal)) = at_most {
+        if scan_private(app, did, "apppass/").await?.len() >= max {
+            return Err(refusal);
+        }
     }
     let s = vlatproto::cid::base32_encode(&rand::random::<[u8; 10]>());
     let password = format!("{}-{}-{}-{}", &s[0..4], &s[4..8], &s[8..12], &s[12..16]);
     let created_at = vlatproto::events::now_rfc3339();
-    let h = app_password_hash(&did, &password);
+    let h = app_password_hash(did, &password);
     let mut meta = json!({"name": name, "createdAt": created_at, "privileged": privileged, "hash": h});
     let mut out = json!({"name": name, "password": password, "createdAt": created_at, "privileged": privileged});
-    if let Some(s) = &scopes {
+    if let Some(s) = scopes {
         meta["scopes"] = json!(s);
         out["scopes"] = json!(s);
     }
+    if let Some(m) = member {
+        meta["member"] = json!(m);
+        out["member"] = json!(m);
+    }
     let muts = vec![
-        pmut(&did, &format!("apppass/{name}"), Some(to_json_bytes(&meta))),
-        pmut(&did, &format!("apphash/{h}"), Some(name.as_bytes().to_vec())),
+        pmut(did, &format!("apppass/{name}"), Some(to_json_bytes(&meta))),
+        pmut(did, &format!("apphash/{h}"), Some(name.as_bytes().to_vec())),
     ];
-    app.put_private(&did, muts).await?;
-    Ok(Json(out))
+    app.put_private(did, muts).await?;
+    Ok(Some(out))
 }
 
 async fn list_app_passwords(State(app): AppState, Auth(creds): Auth) -> XResult<Json<J>> {
@@ -3560,13 +3627,23 @@ struct ServiceAuthQ {
 async fn get_service_auth(State(app): AppState, Auth(creds): Auth, Query(q): Query<ServiceAuthQ>) -> XResult<Json<J>> {
     let did = user_did(&creds)?;
     let lxm = q.lxm.as_deref().filter(|l| !l.is_empty());
-    // a token as the group would carry its whole name elsewhere (0027);
-    // moving the group out takes one for createAccount at the new host
-    match lxm {
-        Some(l @ "com.atproto.server.createAccount") if creds.group().is_some() => {
-            super::groups_admin::may_move(&app, &creds, l, &q.aud).await?
+    // a token as the group carries its whole name elsewhere: only for a
+    // member who may do anything as it (`group_acting::may_speak_as_group`);
+    // moving the group out (createAccount at the new host) takes
+    // authManageAdmin too
+    if creds.group().is_some() {
+        match lxm {
+            Some(l @ "com.atproto.server.createAccount") => {
+                super::groups_admin::may_move(&app, &creds, l, &q.aud).await?
+            }
+            // the host itself tells other hosts about the group's spaces
+            Some(l) if crate::space::is_space_nsid(l) => {
+                return Err(invalid_request(format!(
+                    "a group's session gets no service auth token for the following method: {l}"
+                )))
+            }
+            l => super::group_acting::may_speak_as_group(&creds, l.unwrap_or("*"), &q.aud)?,
         }
-        _ => creds.refuse_group()?,
     }
     let (aud_did, fragment) = match q.aud.split_once('#') {
         Some((d, f)) => (d, Some(f)),
@@ -3600,7 +3677,11 @@ async fn get_service_auth(State(app): AppState, Auth(creds): Auth, Query(q): Que
     // a scoped app password is held to its scopes here as OAuth is: else a
     // service token would carry what the scopes withhold
     if matches!(creds, Credentials::OAuth { .. }) || creds.app_pass_scopes().is_some() {
-        creds.need_rpc(lxm.unwrap_or("*"), &q.aud)?;
+        match creds.group() {
+            // a group member's roles were asked above
+            Some(_) => creds.need_rpc_scope(lxm.unwrap_or("*"), &q.aud)?,
+            None => creds.need_rpc(lxm.unwrap_or("*"), &q.aud)?,
+        }
     }
     let acct = app.account(&did).await?;
     if is_takendown_account(&acct) && lxm != Some("com.atproto.server.createAccount") {
@@ -3926,7 +4007,12 @@ pub(super) fn scoped_app_password_fixture_rows(did: &str) -> Vec<super::private_
     let st = RefreshState {
         family: "0006439b2a1c0000aabbccddeeff0022".into(),
         exp: 1_797_776_000,
-        app_password: Some(AppPassRef { name: "bot".into(), privileged: false, scopes: Some(scopes.into()) }),
+        app_password: Some(AppPassRef {
+            name: "bot".into(),
+            privileged: false,
+            scopes: Some(scopes.into()),
+            member: None,
+        }),
         created_at: 1_790_000_000,
         next_id: None,
         auth_cred: None,
@@ -3969,7 +4055,7 @@ pub(super) fn fixture_rows(did: &str) -> Vec<super::private_rows::PrivateRow> {
     let st = RefreshState {
         family: fam.into(),
         exp: 1_797_776_000,
-        app_password: Some(AppPassRef { name: "ci".into(), privileged: true, scopes: None }),
+        app_password: Some(AppPassRef { name: "ci".into(), privileged: true, scopes: None, member: None }),
         created_at: 1_790_000_000,
         next_id: Some("00112233445566778899aabbccddeeff0011223344556677".into()),
         auth_cred: None,

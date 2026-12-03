@@ -72,6 +72,34 @@ export type Invite = {
   group?: { did: string; handle: string; displayName: string; description?: string | null }
 }
 
+/** An app signed in to the group (vlpds.groups.listSessions), for the member it acts for. */
+export type GroupSession = {
+  /** `oauth:…` or `legacy:…`, for revokeSession. */
+  id: string
+  kind: 'oauth' | 'appPassword'
+  member: string
+  handle?: string | null
+  /** OAuth: the app's client ID and the scope it holds. */
+  clientId?: string
+  scope?: string
+  /** An app password's session: the app password's name. */
+  appPassword?: string | null
+  /** Milliseconds since the epoch. */
+  signedInAt?: number | null
+  refreshedAt?: number | null
+  expiresAt?: number | null
+}
+
+/** One of the group's app passwords (vlpds.groups.listAppPasswords), never the password. */
+export type GroupAppPassword = {
+  name: string
+  member: string
+  handle?: string | null
+  createdAt: string
+  privileged: boolean
+  scopes?: string
+}
+
 export const JOIN_POLICIES: { value: JoinPolicy; label: string; hint: string }[] = [
   { value: 'open', label: 'Open', hint: 'Anyone can join at once.' },
   { value: 'approval', label: 'By approval', hint: 'People ask to join, and members who manage members let them in.' },
@@ -124,4 +152,22 @@ export function expiryIn(days: number, now = Date.now()): string | undefined {
 /** A person as the lists show them: @handle, else the DID. */
 export function who(p: { did?: string; member?: string; invitee?: string; handle?: string | null }): string {
   return p.handle ? `@${p.handle}` : (p.did ?? p.member ?? p.invitee ?? '')
+}
+
+/** What a group session is, as the list names it: the app's host for OAuth, else the app password. */
+export function sessionApp(s: GroupSession): string {
+  if (s.kind === 'appPassword') return `App password “${s.appPassword ?? '?'}”`
+  try {
+    const u = new URL(s.clientId ?? '')
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' ? 'An app on this device' : u.hostname
+  } catch {
+    return s.clientId ?? 'An app'
+  }
+}
+
+/** What a group app password may do, in a few words: the member's roles, narrowed by its scopes. */
+export function appPasswordAccess(p: Pick<GroupAppPassword, 'privileged' | 'scopes'>): string {
+  const scopes = p.scopes?.split(' ').filter((s) => s && s !== 'atproto') ?? []
+  const what = scopes.length === 0 ? 'As far as the roles go' : `Only ${scopes.length} permission${scopes.length === 1 ? '' : 's'}, within the roles`
+  return p.privileged ? `${what}, with DMs` : what
 }

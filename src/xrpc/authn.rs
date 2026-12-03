@@ -21,6 +21,10 @@ pub enum Credentials {
         did: String,
         privileged: bool,
         scopes: Option<super::oauth::ScopeSet>,
+        /// `--groups`: a group's app password, which a member made and
+        /// which acts for them as far as their roles allow now (and its
+        /// scopes, if any, allow). Never full access.
+        group: Option<Arc<crate::groups::GroupActor>>,
     },
     OAuth {
         did: String,
@@ -140,10 +144,11 @@ impl Credentials {
         self.app_pass_scopes().is_none_or(f)
     }
 
-    /// A group's session: who acts, and what their roles hold.
+    /// A group's session (OAuth, or a group's app password): who acts, and
+    /// what their roles hold.
     pub fn group(&self) -> Option<&crate::groups::GroupActor> {
         match self {
-            Credentials::OAuth { group: Some(g), .. } => Some(g),
+            Credentials::OAuth { group: Some(g), .. } | Credentials::AppPassword { group: Some(g), .. } => Some(g),
             _ => None,
         }
     }
@@ -360,13 +365,19 @@ impl Credentials {
     }
 
     pub fn need_rpc(&self, lxm: &str, aud: &str) -> XResult<()> {
+        self.need_rpc_scope(lxm, aud)?;
+        self.require_roles(|| crate::groups::perms::Atom::rpc(lxm, aud))
+    }
+
+    /// [`Credentials::need_rpc`]'s scope half alone: the token's (or the
+    /// app password's) scope, not a group member's roles.
+    pub fn need_rpc_scope(&self, lxm: &str, aud: &str) -> XResult<()> {
         let base = self.base_rpc(lxm, aud);
         // the reference pipethrough's answer to a non-privileged app password
         if matches!(self, Credentials::AppPassword { .. }) && !base {
             return Err(XrpcError::bad("InvalidToken", "Bad token method"));
         }
-        self.require_scope(base, self.scope_rpc(lxm, aud), || format!("rpc:{lxm}?aud={}", aud.replace('#', "%23")))?;
-        self.require_roles(|| crate::groups::perms::Atom::rpc(lxm, aud))
+        self.require_scope(base, self.scope_rpc(lxm, aud), || format!("rpc:{lxm}?aud={}", aud.replace('#', "%23")))
     }
 
     pub fn need_blob(&self, mime: &str) -> XResult<()> {

@@ -178,7 +178,7 @@ pub(crate) struct Resp {
 }
 
 /// A DPoP request, retried once on use_dpop_nonce (as real clients do).
-async fn dpop_send(
+pub(crate) async fn dpop_send(
     s: &Srv,
     key: &DpopKey,
     method: reqwest::Method,
