@@ -44,6 +44,8 @@ const PURPOSE_LABEL: Record<string, string> = {
   auth_factor: 'sign-in code',
   sign_in_alert: 'sign-in alert',
   security_change: 'security notice',
+  group_invite: 'group invite',
+  group_notice: 'group notice',
   admin: 'operator email',
 }
 export const purposeLabel = (p: string) => PURPOSE_LABEL[p] ?? p

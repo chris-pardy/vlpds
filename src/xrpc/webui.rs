@@ -109,6 +109,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/account", get(account_shell))
         .route("/account/", get(account_shell))
         .route("/account/{*rest}", get(account_shell))
+        // a group's join page and the notices page its mails link to (--groups)
+        .route("/groups/{*rest}", get(account_shell))
         .route("/admin", get(admin_shell))
         .route("/admin/", get(admin_shell))
         .route("/admin/{*rest}", get(admin_shell))

@@ -555,6 +555,9 @@ pub async fn submit_report(app: &App, reporter: &str, input: &ReportIn) -> XResu
     let mut muts = log_muts(group, &e).to_vec();
     muts.extend(open(group, subject_row(app, group, &subject.uri).await?, &e, 1).1);
     write(app, group, muts).await?;
+    drop(_g);
+    // mails the members who work the queue, if they want it
+    crate::xrpc::groups_links::notify_report(app, group, &input.reason_type, subject.record.is_some()).await;
     Ok(json!({"eventId": e.event_id, "createdAt": e.created_at}))
 }
 
@@ -792,6 +795,26 @@ pub async fn query_subject_history(
     let keep = |e: &EventRow| cid.is_none_or(|c| e.cid.as_deref() == Some(c));
     let (events, cursor) = events(app, group, subject_prefix(group, &s.uri), page, keep).await?;
     Ok(listing("events", events.iter().map(|e| e.view(false)).collect(), cursor))
+}
+
+/// The group's whole moderation history, oldest first, as JSON lines: each
+/// event's `org.atgrp.mod.defs#eventView`, naming who acted, for a member
+/// holding `actor` whose roles may query the queue (`authModerate`). Not
+/// in the spec (it leaves exports to hosts); vlpds's own.
+pub async fn export_history(app: &App, group: &str, actor: &Held) -> XResult<Vec<u8>> {
+    require(app, group).await?;
+    allows_rpc(app, actor, QUERY_SUBJECTS)?;
+    let p = app.partition(group)?;
+    let prefix = state::group_mod_key(group, b'e', &[]);
+    let end = vlsync_store::keys::prefix_end(&prefix);
+    let mut iter = p.db.scan(prefix..end).await.map_err(XrpcError::from_err)?;
+    let mut out = Vec::new();
+    while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
+        let e = EventRow::decode(&kv.value).map_err(XrpcError::from_err)?;
+        serde_json::to_writer(&mut out, &e.view(false)).map_err(XrpcError::from_err)?;
+        out.push(b'\n');
+    }
+    Ok(out)
 }
 
 /// `org.atgrp.mod.updateSubject` input.

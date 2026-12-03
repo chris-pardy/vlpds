@@ -112,7 +112,7 @@ fn forbidden(message: &str) -> XrpcError {
 
 /// The signed-in account: a full session of an account here (the account
 /// page's), groups on.
-fn me(app: &App, creds: &Credentials) -> XResult<String> {
+pub(super) fn me(app: &App, creds: &Credentials) -> XResult<String> {
     if !app.config.groups {
         return Err(crate::groups::off());
     }
@@ -123,7 +123,7 @@ fn me(app: &App, creds: &Credentials) -> XResult<String> {
 }
 
 /// An active account here, not a group.
-async fn active_person(app: &App, did: &str) -> XResult<()> {
+pub(super) async fn active_person(app: &App, did: &str) -> XResult<()> {
     let a = super::internal::account_anywhere(app, did).await?;
     if a.status.is_some() || super::server::is_takendown_account(&a) {
         return Err(XrpcError::bad("AccountInactive", "this account is not active"));
@@ -135,7 +135,7 @@ async fn active_person(app: &App, did: &str) -> XResult<()> {
 }
 
 /// The handle of an account in this cluster, if it is active.
-async fn handle_of(app: &App, did: &str) -> Option<String> {
+pub(super) async fn handle_of(app: &App, did: &str) -> Option<String> {
     let a = super::internal::account_anywhere(app, did).await.ok()?;
     a.status.is_none().then_some(a.handle)
 }
@@ -170,6 +170,7 @@ fn abilities(app: &App, group: &str, me: &str, held: &Held) -> J {
         "config": can(space_atom(&meta, "update", CONFIG)),
         "invite": can(space_atom(&join::inbox(me), "create", INVITE)),
         "requests": rpc(join::LIST_JOIN_REQUESTS),
+        "moderate": rpc(crate::groups::moderation::QUERY_SUBJECTS),
         "assign": assign,
     })
 }
@@ -180,13 +181,13 @@ fn can_manage(abilities: &J) -> bool {
         .any(|k| abilities[k].as_bool() == Some(true))
 }
 
-async fn about_of(view: &GroupView) -> XResult<J> {
+pub(super) async fn about_of(view: &GroupView) -> XResult<J> {
     let about = view.record_in(&meta_space(&view.did), &format!("{ABOUT}/self")).await?;
     Ok(about.map(|(_, v)| v).unwrap_or_else(|| json!({})))
 }
 
 /// Whether anyone may read the group's meta space (its about and config).
-fn is_public(view: &GroupView) -> bool {
+pub(super) fn is_public(view: &GroupView) -> bool {
     view.policy(&meta_space(&view.did)).is_some_and(|p| p.public_read())
 }
 
@@ -219,7 +220,7 @@ fn permission_sets() -> Vec<J> {
 
 /// A group hosted here and live (`GroupNotFound`, `RepoDeactivated`,
 /// `RepoTakendown`), and its records now.
-async fn group_view(app: &App, group: &str) -> XResult<GroupView> {
+pub(super) async fn group_view(app: &App, group: &str) -> XResult<GroupView> {
     join::require(app, group).await?;
     GroupView::load(app, group).await
 }
@@ -316,7 +317,11 @@ async fn get_group(State(app): AppState, Auth(creds): Auth, Query(q): Query<Grou
         "request": request.map(|r| r.to_json()),
         "invites": invites,
         "can": can,
+        "mail": app.config.mailer.is_some(),
     });
+    if membership.is_some() {
+        out["notices"] = super::groups_links::notices_for(&app, &q.group, &me, &held).await?;
+    }
     let meta_policy = view.policy(&meta_space(&q.group)).cloned();
     let reads_meta = match &meta_policy {
         Some(p) => view.space_access(p, Some(&me), Access::Read).await?,

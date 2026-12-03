@@ -79,6 +79,7 @@ mod groups_account;
 mod groups_acting;
 mod groups_join;
 mod groups_lifecycle;
+mod groups_links;
 mod groups_mod;
 mod groups_sessions;
 mod ha_auth;

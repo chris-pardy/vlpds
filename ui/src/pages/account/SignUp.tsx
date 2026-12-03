@@ -1,11 +1,15 @@
 import { useState, type FormEvent } from 'react'
 import { BrandFooter, DomainAffix, ErrorNotice, Field, Notice, Spinner, Topbar } from '../../components/ui'
 import { domainOf } from '../../lib/domains'
+import { safeNext } from '../../lib/groups'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
 import { call, setSession } from '../../lib/xrpc'
 
 type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean }
+
+/** Where a new account goes: back to the join page it came from (`?next=`), else its overview. */
+const afterSignUp = () => safeNext(new URLSearchParams(location.search).get('next')) ?? '/account'
 
 /** Account creation (com.atproto.server.createAccount). Apps that want a new
  * account send people through OAuth with prompt=create, which has its own
@@ -38,7 +42,7 @@ export function SignUp() {
         body: { handle: full, email: email.trim(), password, inviteCode: invite.trim() || undefined },
       })
       setSession(out)
-      navigate('/account', { replace: true })
+      navigate(afterSignUp(), { replace: true })
     } catch (err) {
       setError(err)
     } finally {

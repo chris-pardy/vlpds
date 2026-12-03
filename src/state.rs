@@ -63,6 +63,12 @@
 //! sY/{group}\0h{subject}\0{seq}     -> empty: the subject's events
 //! sY/{group}\0o{owner}\0{seq}       -> empty: the events on the owner (a DID subject, or a record's author)
 //!
+//! and private rows of the group's (`p/{group}\0{name}`, swept with its
+//! other private rows):
+//!
+//! grplink/{digest}                 -> a join link (JSON: id, createdBy, createdAt, expiresAt?, maxUses?, uses, roles, email?, hint); `digest` a keyed hash of the code (`crate::groups::links`)
+//! grpnotice/{member}               -> a member's email notices (JSON: off, sent) (`crate::xrpc::groups_links`)
+//!
 //! `{reg id}` is [`registration_id`]. A writer is in `sW` or `sX`, never
 //! both. The newer families are ones a build before them never reads, so
 //! it can run over a bucket that has them.

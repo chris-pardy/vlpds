@@ -14,7 +14,7 @@ const AdminApp = lazy(() => import('./pages/admin/AdminApp').then((m) => ({ defa
 
 function App() {
   const path = usePath()
-  const area = path.startsWith('/account')
+  const area = path.startsWith('/account') || path.startsWith('/groups/')
     ? 'account'
     : path.startsWith('/admin')
       ? 'admin'

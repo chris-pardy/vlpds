@@ -441,9 +441,20 @@ limit!(
 );
 limit!(SPACE_NOTIFY_IN_DAY, 50, "space-notify-in-day", Did, "space.notifyRepoUpdate received, per writer", DAY, 10000);
 
+// --groups: each invite by email mails an address nobody here vouched for.
+limit!(
+    GROUP_INVITE_MAIL,
+    51,
+    "group-invite-mail",
+    Did,
+    "group invites by email (vlpds.groups.inviteByEmail), per inviting member",
+    DAY,
+    20
+);
+
 pub const DEFAULT_MAIL_DAILY_BUDGET: u32 = 900;
 
-pub const BUILTIN: [&Limit; 51] = [
+pub const BUILTIN: [&Limit; 52] = [
     &GLOBAL_IP,
     &GET_REPO,
     &CREATE_SESSION_DAY,
@@ -495,6 +506,7 @@ pub const BUILTIN: [&Limit; 51] = [
     &SPACE_WRITE_DAY,
     &SPACE_NOTIFY_IN_HOUR,
     &SPACE_NOTIFY_IN_DAY,
+    &GROUP_INVITE_MAIL,
 ];
 
 /// A confidential client's backend calls these for all of its users from

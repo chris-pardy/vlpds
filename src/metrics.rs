@@ -390,6 +390,8 @@ pub fn init_counters() {
             "auth_factor",
             "sign_in_alert",
             "security_change",
+            "group_invite",
+            "group_notice",
         ] {
             for r in ["sent", "failed", "dropped"] {
                 crate::mail::MAIL_MESSAGES.with_label_values(&[r, purpose]);

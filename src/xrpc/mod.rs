@@ -27,6 +27,7 @@ mod groups;
 pub mod groups_account;
 pub mod groups_admin;
 pub mod groups_join;
+pub mod groups_links;
 pub mod groups_mod;
 mod handle_domains;
 mod identity;
@@ -328,7 +329,8 @@ pub fn router(app: Arc<App>) -> Router {
                         .merge(groups_join::routes())
                         .merge(groups_mod::routes())
                         .merge(groups_admin::routes())
-                        .merge(groups_account::routes()),
+                        .merge(groups_account::routes())
+                        .merge(groups_links::routes()),
                     false => Router::new(),
                 }),
         ))
