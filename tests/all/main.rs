@@ -80,6 +80,7 @@ mod groups_acting;
 mod groups_join;
 mod groups_lifecycle;
 mod groups_mod;
+mod groups_sessions;
 mod ha_auth;
 mod ha_liveness;
 mod handle_domains;

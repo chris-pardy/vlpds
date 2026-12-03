@@ -390,8 +390,9 @@ async fn roles_narrow_a_session_at_once_and_removal_ends_it() {
     access = r.body["access_token"].as_str().unwrap().to_string();
     assert_eq!(put_about(access.clone(), "Three").await.status, 200);
     boss.delete_record(&g.members(), "org.atgrp.membership", &bob.did).await.ok();
+    // put out: the follow-up ends the session (groups_sessions.rs)
     let r = put_about(access.clone(), "Four").await;
-    assert_eq!(r.status, 403, "{}", r.body);
+    assert_eq!((r.status, r.body["error"].as_str()), (401, Some("invalid_token")), "{}", r.body);
     // put out: the refresh ends the session
     let r = refresh(&sv, &f, &rt, &[]).await;
     assert_eq!(r.body["error"], "invalid_grant", "{}", r.body);
@@ -411,10 +412,11 @@ async fn a_group_session_is_never_full_access() {
         c.post("com.atproto.server.updateEmail", json!({"email": "g@example.com"})).await,
         c.post("com.atproto.server.requestAccountDelete", json!({})).await,
         c.post("com.atproto.server.deleteAccount", json!({"did": g.did, "password": "x", "token": "x"})).await,
-        c.get("com.atproto.server.getServiceAuth", &[("aud", "did:web:example.com")]).await,
+        // (a service auth token as the group is the whole repo's, which an
+        // admin has: groups_sessions.rs)
         c.get(
             "com.atproto.server.getServiceAuth",
-            &[("aud", "did:web:example.com"), ("lxm", "app.bsky.feed.getTimeline")],
+            &[("aud", "did:web:example.com"), ("lxm", "com.atproto.server.createAppPassword")],
         )
         .await,
         c.get("app.bsky.actor.getPreferences", &[]).await,

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { assigns, expiryIn, inviteKey, joinPolicyLabel, permissionLabel, roleName, splitPermissions, validRoleId, who } from '../src/lib/groups.ts'
+import { appPasswordAccess, assigns, expiryIn, inviteKey, joinPolicyLabel, permissionLabel, roleName, sessionApp, splitPermissions, validRoleId, who } from '../src/lib/groups.ts'
 
 const SETS = [
   { id: 'include:org.atgrp.authManageMembers', title: 'Group members', detail: 'Manage members.' },
@@ -39,4 +39,18 @@ test('names read as people see them', () => {
 test('invites expire a number of days out, or never', () => {
   assert.equal(expiryIn(0), undefined)
   assert.equal(expiryIn(1, Date.UTC(2026, 0, 1)), '2026-01-02T00:00:00.000Z')
+})
+
+test('the apps signed in as the group read as what they are', () => {
+  const base = { id: 'oauth:1', member: 'did:plc:a' }
+  assert.equal(sessionApp({ ...base, kind: 'oauth', clientId: 'https://app.example.com/client-metadata.json' }), 'app.example.com')
+  assert.equal(sessionApp({ ...base, kind: 'oauth', clientId: 'http://localhost?scope=atproto' }), 'An app on this device')
+  assert.equal(sessionApp({ ...base, kind: 'oauth', clientId: 'not a url' }), 'not a url')
+  assert.equal(sessionApp({ ...base, id: 'legacy:1', kind: 'appPassword', appPassword: 'bot' }), 'App password “bot”')
+})
+
+test("a group app password is the member's roles, narrowed by its scopes", () => {
+  assert.equal(appPasswordAccess({ privileged: false }), 'As far as the roles go')
+  assert.equal(appPasswordAccess({ privileged: true, scopes: 'atproto repo:app.bsky.feed.like' }), 'Only 1 permission, within the roles, with DMs')
+  assert.equal(appPasswordAccess({ privileged: false, scopes: 'atproto repo:a blob:*' }), 'Only 2 permissions, within the roles')
 })

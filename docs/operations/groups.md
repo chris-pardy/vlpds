@@ -22,7 +22,7 @@ diagram:
     - "m -> mem: read · write by role"
 facts:
   - { value: "off", label: by default, note: "--groups (VLPDS_GROUPS); needs --spaces", tone: amber }
-  - { value: "0", label: credentials of a group's own, note: "no password, email, second factor or app password", tone: blue }
+  - { value: "0", label: credentials of a group's own, note: "no password, email or second factor; its app passwords are members'", tone: blue }
   - { value: "2", label: spaces every group has, note: "org.atgrp.meta/self · org.atgrp.members/self", tone: violet }
 ```
 
@@ -54,8 +54,10 @@ NSID, so people here can still belong to groups hosted elsewhere. The bundled
 ## A group account
 
 A group has a DID, a handle, a repo and a signing key like any account. It has
-no password, email, second factor, app password or sign-in provider, and it
-can't control accounts or be controlled. Members act for it instead.
+no password, email, second factor or sign-in provider, and it can't control
+accounts or be controlled. Members act for it instead, over OAuth or with an
+app password a member made for it, which acts for that member
+([Group app passwords](#group-app-passwords)).
 `updateAccountPassword`, `updateAccountEmail` and `setAccountControllers` refuse
 a group with `InvalidRequest` "A group has no credentials of its own".
 
@@ -122,8 +124,9 @@ recorded with it, and the token response says who with `member`.
   password unchanged since the approval, and the group active. Otherwise the
   session ends (`invalid_grant`).
 - **Never full access**, whatever the client. `createAppPassword`, TOTP,
-  email, account deletion, `getServiceAuth` and the AppView proxy all refuse
-  it.
+  email, account deletion, preferences and the default AppView proxy all
+  refuse it. `getServiceAuth` and `atproto-proxy` take a role holding the
+  whole repo ([Speaking as the group elsewhere](#speaking-as-the-group-elsewhere)).
 - **Making a group.** `prompt=create` with a scope that asks to act as a group
   (its meta or members space, `include:org.atgrp.authManage*` or
   `authModerate`, or an `org.atgrp` moderation method) shows a page with a
@@ -163,8 +166,72 @@ space's policy can't be changed.
 A group's session can't use `clearRecords`, `importRepo`,
 `importSpaceMeta` or the memberspace methods (`putMembers` and the rest):
 its records change one checked write at a time, and its spaces have no
-member lists of their own. Nor can it call `getServiceAuth` or reach the
-AppView.
+member lists of their own. Nor can it reach the AppView unless the app names
+it with `atproto-proxy`, as below.
+
+`listSpaces` on a group's session lists only the spaces the token's scope and
+the member's roles read now, as vivarium does: an `unlisted` space, or one
+whose policy grants none of the member's roles, isn't there for them. A
+page can come back shorter than `limit` with a `cursor` for the rest.
+
+### Speaking as the group elsewhere
+
+As the reference host's `proxy.rs`, a token the group signs goes only to a
+member whose roles may do anything as it: they hold the whole repo
+(`repo:*`; the `admin` role does), and the session's scope holds the method
+(`rpc:`, or `transition:generic`). Both are asked at each request, the
+scope first (`403 ScopeMissingError`), then the roles (`403 Forbidden` "Only
+a member whose roles may do anything as the group (repo:*) may call other
+services as it"), ahead of what an `org.atgrp` method's own role grant
+would allow.
+
+- `com.atproto.server.getServiceAuth` gives such a member a token with the
+  group as `iss`. A token with no `lxm` is allowed, for a minute, as for any
+  account. The protected methods are refused as for anyone, and so are the
+  space methods (`com.atproto.space.*`, 400 `InvalidRequest`): the host
+  itself tells other hosts about the group's spaces. `createAccount` (moving
+  the group out) takes `authManageAdmin` too.
+- `atproto-proxy` sends a call on as the group to the service it names, with
+  a service token for that service. A group's session has no default
+  service: a call with no `atproto-proxy` header that would go to the
+  AppView is refused (403).
+
+### Group app passwords
+
+An app that can't do OAuth signs in to a group with an app password a member
+made for it: `com.atproto.server.createSession` with the group's handle (or
+DID) and the password. The password acts for the member who made it:
+
+- **Their roles, at each request.** What the session may do is what the
+  member's roles allow as they stand, as for an OAuth session, narrowed by
+  the app password's scopes if it has any (an app password with scopes is
+  held to them as an account's is). `getServiceAuth` and `atproto-proxy`
+  take the whole repo, as above. An app password reads and writes no space,
+  with scopes or without: space data is OAuth only.
+- **Never full access.** Like a group's OAuth session, it can't manage
+  passwords, email, two-factor or the account page.
+- **Ended with the membership.** Every request checks that the member is
+  still one (`400 ExpiredToken` "Token has been revoked" otherwise), and so
+  does every refresh. When a member leaves or is put out, the follow-up
+  deletes their app passwords and ends the sessions made with them.
+- **Who.** Any member may make one for themselves, on the account page
+  (`vlpds.groups.createAppPassword`), with a name of 1 to 64 characters,
+  optional scopes and whether it may reach DMs. A group holds 25 at most
+  (`TooManyAppPasswords`); names are the group's (`DuplicateName`). A
+  member lists and revokes their own; a member whose roles hold
+  `authManageAdmin` lists and revokes everyone's.
+
+The group has no password of its own: `createSession` with anything else
+than one of its app passwords fails as a wrong password does.
+
+### Apps signed in as the group
+
+The account page lists the apps signed in to a group, over OAuth or with one
+of its app passwords, each with the member it acts for and when it signed in
+and was last used (`vlpds.groups.listSessions`). A member sees and signs out
+their own; a member whose roles hold `authManageAdmin` sees and signs out
+everyone's (`revokeSession`). Signing out an app password's session leaves
+the app password: revoke the app password to stop it signing in again.
 
 ### Follow-up
 
@@ -175,11 +242,20 @@ host brings the rest into line before it answers:
   set;
 - the space index lists exactly the group's spaces that aren't `unlisted`;
 - space credentials the host issued to someone who may no longer read the
-  space are revoked;
+  space are revoked, here and at each writer's PDS elsewhere (below);
+- the OAuth sessions and app passwords of someone no longer a member end;
 - each member's list of groups (for the sign-in chooser) is updated.
 
 It is idempotent, and runs for every group hosted on a node when the node
 starts, so a crash midway is put right then.
+
+A revoked credential could still read the space's records where they're kept:
+each writer's own repo, on their PDS. As the reference host's
+`revoke_issued`, the host sends `com.atproto.space.notifyCredentialsRevoked`
+(`{space, credentials}`, at most 100 `jti`s a call) to the PDS of each writer
+of the space whose account isn't here, signed as the group with the writer's
+DID as `aud`. It is sent in the background, once, with a 10 second timeout;
+a failure is logged without the space or the writer.
 
 ## Joining, leaving and invites
 
@@ -368,8 +444,8 @@ driven by a group session of a member whose roles hold both
 the method in the session's scope (`transition:generic` covers them):
 
 1. `com.atproto.server.getServiceAuth` with `lxm`
-   `com.atproto.server.createAccount` and the new host's DID as `aud`. A
-   group session gets no other service token.
+   `com.atproto.server.createAccount` and the new host's DID as `aud`. An
+   app password's session can't: moving out takes OAuth.
 2. The new host copies the repo (`com.atproto.sync.getRepo`, its blobs) and
    each group space (`com.atproto.space.exportSpaceMeta` and
    `com.atproto.space.getRepo`, read as the group).
@@ -410,6 +486,11 @@ the account it's working as (the signed-in account, or one of its
   from the `org.atgrp.*` permission sets, which roles it can assign, and
   whether new members get it), and editing the group's name, description
   and join policy.
+- **Apps signed in as the group** and **Group app passwords**, on every
+  member's page: the apps signed in to the group for them (or for anyone,
+  for a member who manages the group), with a sign-out button each; the
+  group's app passwords the same way; and a form to make an app password,
+  which shows the password once.
 
 The page is a session of the member, never of the group. Each change is
 made by the server as that member, through the same checks as a group
@@ -432,6 +513,8 @@ App passwords and OAuth tokens from other apps can't use them.
 | `listInvites`, `invite` (`invitee`: handle or DID), `revokeInvite` (`uri`) | the group's invites |
 | `join`, `cancelJoinRequest`, `leave` (`group`) | `requestJoin`, `cancelJoinRequest` and `leaveGroup` for the account |
 | `listMyInvites`, `createInbox` | the account's inbox and the invites in it from groups here |
+| `listSessions` (`group`), `revokeSession` (`group`, `id`) | the apps signed in to the group: the account's own, or everyone's for a member holding `authManageAdmin` (`all: true`). Each has `id`, `kind` (`oauth` or `appPassword`), `member`, `handle`, `clientId` and `scope` or `appPassword`, `signedInAt`, `refreshedAt` and `expiresAt`. A session that isn't the caller's to end is `403 Forbidden`, a missing one `400 NotFound` |
+| `createAppPassword` (`group`, `name`, `privileged?`, `scopes?`), `listAppPasswords` (`group`), `revokeAppPassword` (`group`, `name`) | the group's app passwords, as above. `createAppPassword` answers with the password, once; the listing has `name`, `member`, `handle`, `createdAt`, `privileged` and `scopes` |
 
 Writes count against the member's `space-write-hour` and `space-write-day`
 limits. On a cluster, a method naming a `group` runs on the node holding
@@ -466,6 +549,10 @@ Outside Spaces' own rows:
   checked against the group's records whenever it is read, and dropped once
   none of its invites is live.
 - OAuth sessions and remembered consent for a group carry the member.
+- A group's app passwords are an account's app password rows (`apppass/`,
+  `apphash/`, private, on the group) with a `member`, and the sessions made
+  with them (`sess/`) carry it too. They go with the group, as an account's
+  do.
 
 And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
 A write checked against a group's roles carries the generation it was checked
@@ -526,3 +613,13 @@ Known differences:
 - On a cluster, the sign-in chooser and consent read a group's records only
   on the node holding its shard: a member signing in through another node
   doesn't see the group yet.
+- An activity list of what each app did as the group (the reference host
+  logs its group tokens' calls). The sign-in log has the sign-ins: an OAuth
+  sign-in on the member's account, an app password's on the group's.
+- The reference host's own names for the same things
+  (`org.atgrp.internal.createAppPassword`, `listAppPasswords`,
+  `revokeAppPassword`, `listGroupTokens`, `revokeGroupToken`): here they are
+  the account page's `vlpds.groups.*` methods, on the member's full session.
+  The reference lets only a member who may do anything as the group make an
+  app password; here any member may, bounded by their roles.
+- An MCP endpoint for groups: vlpds has no MCP endpoint.

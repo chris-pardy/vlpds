@@ -15,9 +15,14 @@
 //!   a generation-moving write, and for every group at startup: writers who
 //!   lost `write` leave each space's writer set, the space index
 //!   (`org.atgrp.space` in the members space) lists the spaces that aren't
-//!   unlisted, credentials issued to people who lost `read` are revoked, and
-//!   each member's index of their groups (for the OAuth chooser) holds the
-//!   group. Idempotent.
+//!   unlisted, credentials issued to people who lost `read` are revoked
+//!   (here, and at the hosts of the space's writers elsewhere, by
+//!   `notifyCredentialsRevoked`), former members' app passwords and
+//!   sessions as the group end, and each member's index of their groups
+//!   (for the OAuth chooser) holds the group. Idempotent.
+//! - A group's session speaks as the group elsewhere (getServiceAuth,
+//!   `atproto-proxy`) only for a member who may do anything as it
+//!   ([`may_speak_as_group`]).
 //!
 //! Storage (private rows): `_groups:{member}` / `g:{group}` (a member's
 //! groups, a hint checked against the membership at each use), and under
@@ -87,6 +92,52 @@ pub(super) async fn member_holds(app: &App, group: &str, member: &str, epoch: &s
         return Ok(true);
     }
     Ok(crate::xrpc::auth_epoch(app, member).await? == epoch)
+}
+
+/// The member a group's app password acts for, at this request (its
+/// sessions are the group's only legacy ones): groups on, the group
+/// switched on, `member` still a member. Else the session is over.
+pub(super) async fn app_password_actor(app: &App, group: &str, member: &str) -> XResult<GroupActor> {
+    let revoked = || super::server::expired_token("Token has been revoked");
+    if !app.config.groups {
+        return Err(revoked());
+    }
+    let acct = super::server::account_if_exists(app, group).await?.ok_or_else(revoked)?;
+    if !crate::groups::is_group(&acct) {
+        return Err(revoked());
+    }
+    if let Some(st) = acct.status.as_deref() {
+        return Err(super::inactive_account_error(st));
+    }
+    let view = GroupView::load(app, group).await?;
+    if view.membership(member).await?.is_none() {
+        return Err(revoked());
+    }
+    let held = view.held(member).await?.unwrap_or_default();
+    Ok(GroupActor { member: member.into(), held, gen: view.gen })
+}
+
+/// Whether a group's session may speak as the group to another service:
+/// `getServiceAuth` for `lxm` (`*`: a token for any method) at `aud`, or
+/// `atproto-proxy` of `lxm` to `aud` (the reference group host's
+/// `may_call`). The session's scope must hold the call, and its member's
+/// roles now must let them do anything as the group: the whole repo
+/// (`repo:*`), the reference's `may_issue`. Decided here, ahead of the
+/// roles' `allows`: the host can't see what another service does with
+/// the group's name, so no narrower grant (an `org.atgrp.*` method's own,
+/// say) stands in for it. Any other session: nothing to check here.
+pub(super) fn may_speak_as_group(creds: &Credentials, lxm: &str, aud: &str) -> XResult<()> {
+    let Some(actor) = creds.group() else { return Ok(()) };
+    creds.need_rpc_scope(lxm, aud)?;
+    match perms::holds_whole_repo(&actor.held.atoms) {
+        true => Ok(()),
+        false => Err(XrpcError {
+            status: axum::http::StatusCode::FORBIDDEN,
+            error: "Forbidden".into(),
+            message: "Only a member whose roles may do anything as the group (repo:*) may call other services as it"
+                .into(),
+        }),
+    }
 }
 
 // --- a member's groups (the chooser's index) ---
@@ -379,6 +430,9 @@ async fn revoke_lost(app: &Arc<App>, view: &GroupView, memberships: &BTreeMap<St
             drop.push(name);
         }
     }
+    if !lost.is_empty() {
+        tell_writers_revoked(app, view, &lost).await;
+    }
     if let Some(sp) = &app.spaces {
         for (space, jtis) in &lost {
             for chunk in jtis.chunks(100) {
@@ -399,6 +453,95 @@ async fn revoke_lost(app: &Arc<App>, view: &GroupView, memberships: &BTreeMap<St
     if !drop.is_empty() {
         let muts = drop.iter().map(|n| super::server::pmut(group, n, None)).collect();
         app.put_private(group, muts).await?;
+    }
+    Ok(())
+}
+
+/// The method a space's authority revokes credentials with at a repo host
+/// (proposal 0016 "Revocation"; the reference group host's
+/// `revoke_issued`).
+const NOTIFY_REVOKED: &str = "com.atproto.space.notifyCredentialsRevoked";
+
+const NOTIFY_REVOKED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Tells the host of each writer elsewhere in the spaces of `lost` (space
+/// URI to the `jti`s revoked there) that those credentials are revoked, by
+/// `notifyCredentialsRevoked` with the group's service auth addressed to
+/// the writer, as the reference group host does: a holder reads the
+/// members' repos at their own PDSes, which this server's revocation list
+/// doesn't reach. Best effort and in the background (a host that misses it
+/// refuses the credential when it lapses, within the hour). Writers on this
+/// server or cluster read the revocation list directly.
+async fn tell_writers_revoked(app: &Arc<App>, view: &GroupView, lost: &HashMap<String, Vec<String>>) {
+    let group = view.did.clone();
+    for (space, jtis) in lost {
+        let Some(u) = vlatproto::syntax::parse_space_uri(space) else { continue };
+        let writers = match view.writers(&SpaceRef::new(u.authority, u.space_type, u.skey)).await {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(group = %group, "revocation: a space's writers unread: {}", e.message);
+                continue;
+            }
+        };
+        for writer in writers {
+            if super::space::authority_hosted(app, &writer).await.unwrap_or(true) {
+                continue;
+            }
+            for chunk in jtis.chunks(100) {
+                let (app, group, space, writer, jtis) =
+                    (app.clone(), group.clone(), space.clone(), writer.clone(), chunk.to_vec());
+                tokio::spawn(async move {
+                    if let Err(e) = notify_revoked(&app, &group, &writer, &space, &jtis).await {
+                        // not the space or the writer: the logs name no one's spaces (privacy.md)
+                        tracing::warn!(group = %group, "notifyCredentialsRevoked failed: {e}");
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// One `notifyCredentialsRevoked` to `writer`'s PDS, as the group.
+async fn notify_revoked(app: &App, group: &str, writer: &str, space: &str, jtis: &[String]) -> Result<(), String> {
+    let (key, _) = super::proxy::account_key_status(app, group).await.map_err(|e| e.message)?;
+    let doc = app.did_resolver.resolve(writer).await.map_err(|e| format!("a writer's DID didn't resolve: {e:?}"))?;
+    let endpoint = vlatproto::did_resolver::service_endpoint(&doc, "atproto_pds")
+        .ok_or_else(|| "a writer's DID document names no PDS".to_string())?;
+    let jwt = crate::auth::service_auth_jwt(&key, group, writer, Some(NOTIFY_REVOKED), 60)
+        .map_err(|e| format!("service auth: {e}"))?;
+    let url = format!("{}/xrpc/{NOTIFY_REVOKED}", endpoint.trim_end_matches('/'));
+    let req = vlatproto::http::guarded(app.config.dev_mode)
+        .request(reqwest::Method::POST, &url)
+        .map_err(|e| format!("{url}: {e}"))?;
+    let body = json!({"space": space, "credentials": jtis});
+    let sent = req.bearer_auth(jwt).timeout(NOTIFY_REVOKED_TIMEOUT).json(&body).send().await;
+    match sent {
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("{} from {url}", crate::space::host::describe_response(r).await)),
+        Err(e) => Err(crate::space::host::http_error(&url, e)),
+    }
+}
+
+// --- former members' sessions ---
+
+/// Ends what former members signed in as the group: their app passwords
+/// for it, with every session signed in with one, and their OAuth
+/// sessions. Their roles already refuse each request (a former member
+/// holds nothing); this ends the sessions themselves, as the reference
+/// group host does when someone leaves or is put out.
+async fn end_former_members(app: &Arc<App>, group: &str, memberships: &BTreeMap<String, Vec<String>>) -> XResult<()> {
+    for (_, v) in super::server::scan_private(app, group, "apppass/").await? {
+        let meta: J = serde_json::from_slice(&v).unwrap_or(J::Null);
+        let (Some(name), Some(member)) = (meta["name"].as_str(), meta["member"].as_str()) else { continue };
+        if !memberships.contains_key(member) {
+            super::server::remove_app_password(app, group, name).await?;
+        }
+    }
+    let oauth = |e: crate::oauth::OAuthError| XrpcError::internal(e.description);
+    for s in crate::oauth::store::list_sessions(app, group).await.map_err(oauth)? {
+        if s.member.as_ref().is_some_and(|m| !memberships.contains_key(m)) {
+            crate::oauth::store::delete_session(app, group, &s.id).await.map_err(oauth)?;
+        }
     }
     Ok(())
 }
@@ -489,6 +632,7 @@ async fn follow_once(app: &Arc<App>, group: &str) -> XResult<()> {
         submit_space_guarded(app, group, &space, SpaceOp::Write { writes }, guard).await?;
     }
     revoke_lost(app, &view, &memberships).await?;
+    end_former_members(app, group, &memberships).await?;
     for m in memberships.keys() {
         index_add(app, m, group).await?;
     }

@@ -392,7 +392,8 @@ async fn a_configurer_moves_the_group_out() {
 
     let r = as_alice.get("com.atproto.server.getServiceAuth", &auth("com.atproto.server.createAccount")).await.ok();
     assert!(r["token"].as_str().is_some_and(|t| t.split('.').count() == 3));
-    let r = as_alice.get("com.atproto.server.getServiceAuth", &auth("app.bsky.feed.getTimeline")).await;
+    // a token for anything else is the whole repo's (groups_sessions.rs)
+    let r = as_bob.get("com.atproto.server.getServiceAuth", &auth("app.bsky.feed.getTimeline")).await;
     assert_eq!(r.status, 403, "{r:?}");
     let r = as_bob.get("com.atproto.server.getServiceAuth", &auth("com.atproto.server.createAccount")).await;
     assert_eq!(r.status, 403, "{r:?}");
