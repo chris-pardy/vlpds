@@ -517,6 +517,23 @@ async fn space_host_target(req: Request) -> Result<(Request, Option<String>), Re
     Ok((req, did))
 }
 
+/// A group's person methods (`crate::groups::join`) run at the owner of
+/// the group in their `group` input (a person's service JWT names no
+/// account here): the group generation guard isn't forwarded.
+#[allow(clippy::result_large_err)]
+async fn group_target(req: Request) -> Result<(Request, Option<String>), Response> {
+    let (req, raw) = buffer(req).await?;
+    #[derive(Deserialize)]
+    struct GroupField<'a> {
+        #[serde(borrow, default)]
+        group: Str<'a>,
+    }
+    let b = routing_body(req.headers(), &raw);
+    let group = serde_json::from_slice::<GroupField>(&b).ok().and_then(|f| f.group.0.map(Cow::into_owned));
+    let did = group.filter(|g| g.starts_with("did:")).or_else(|| token_sub(&req));
+    Ok((req, did))
+}
+
 #[allow(clippy::result_large_err)]
 async fn xrpc_target(
     router: &dyn Router,
@@ -524,6 +541,9 @@ async fn xrpc_target(
     req: Request,
 ) -> Result<(Request, Option<String>), Response> {
     let nsid = req.uri().path().strip_prefix("/xrpc/").unwrap_or("");
+    if app.is_some_and(|a| a.config.groups) && crate::groups::join::PERSON_METHODS.contains(&nsid) {
+        return group_target(req).await;
+    }
     if !nsid.starts_with("com.atproto.") && !nsid.starts_with("vlpds.") {
         // e.g. tools.ozone.moderation.getRepo?did= still routes by caller
         let sub = token_sub(&req);

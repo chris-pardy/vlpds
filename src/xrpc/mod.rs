@@ -24,6 +24,7 @@ pub mod federated;
 pub mod firehose_subs;
 pub mod group_acting;
 mod groups;
+pub mod groups_join;
 mod handle_domains;
 mod identity;
 pub mod import_budget;
@@ -323,7 +324,7 @@ pub fn router(app: Arc<App>) -> Router {
                     false => Router::new(),
                 })
                 .merge(match app.config.groups {
-                    true => groups::routes(),
+                    true => groups::routes().merge(groups_join::routes()),
                     false => Router::new(),
                 }),
         ))

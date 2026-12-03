@@ -18,8 +18,8 @@ use vlsync_store::slots::{slot_of, SlotRange};
 /// Every state family a space write or the space host may put in the log
 /// (plan §2.1, C5's sb/sc blob refs).
 pub(super) const SPACE_FAMILIES: &[&[u8]] = &[
-    b"sH/", b"sR/", b"sO/", b"sP/", b"sS/", b"sW/", b"sQ/", b"sM/", b"sN/", b"sX/", b"sG/", b"sE/", b"sV/", b"sb/",
-    b"sc/",
+    b"sH/", b"sR/", b"sO/", b"sP/", b"sS/", b"sW/", b"sQ/", b"sM/", b"sN/", b"sX/", b"sG/", b"sE/", b"sV/", b"sJ/",
+    b"sb/", b"sc/",
 ];
 
 pub(super) const SHARDS: u32 = 4;

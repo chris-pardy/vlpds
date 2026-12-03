@@ -415,6 +415,7 @@ fn path_and_query(uri: &Uri) -> &str {
 //   backstop;
 // - service JWTs are reused per (iss, aud, lxm, signing key) for half their
 //   lifetime; the key is in the cache key so a rotation mints fresh tokens.
+//   Not `org.atgrp.*` ones: a group host claims each token's `jti` once.
 
 const ACCT_TTL: Duration = Duration::from_secs(60);
 const JWT_REUSE: Duration = Duration::from_secs(SERVICE_JWT_TTL_SECS / 2);
@@ -600,6 +601,9 @@ async fn cached_account_counted(app: &App, did: &str, count: bool) -> XResult<Ca
 }
 
 fn service_jwt(acct: &CachedAcct, iss: &str, aud: &str, lxm: &str) -> XResult<Arc<str>> {
+    if lxm.starts_with("org.atgrp.") {
+        return Ok(crate::auth::service_auth_jwt(&acct.key, iss, aud, Some(lxm), SERVICE_JWT_TTL_SECS)?.into());
+    }
     let h = fixed_hash(&(iss, aud, lxm, acct.key_id));
     let hit = |j: &CachedJwt| j.0 == iss && j.1 == aud && j.2 == lxm && j.3 == acct.key_id;
     if let Some(j) = JWTS.get(&h, JWT_REUSE).filter(hit) {

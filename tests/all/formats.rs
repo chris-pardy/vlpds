@@ -422,6 +422,22 @@ fn space_group_gen() -> Vec<u8> {
     pretty(&k)
 }
 
+const JOIN_MEMBER: &str = "did:plc:joiner00000000000000000";
+
+/// A group's pending join request (`sJ`): its row and its order entry.
+fn space_join_request() -> Vec<u8> {
+    let row = vlpds::groups::join::RequestRow { seq: 0x1234_5678, created_at: TIME.into(), message: Some("hi".into()) };
+    let k: BTreeMap<&str, String> = [
+        ("join request sJ/ r", hex::encode(vlpds::state::group_join_request_key(DID, JOIN_MEMBER))),
+        ("row", hex::encode(row.encode())),
+        ("join order sJ/ q", hex::encode(vlpds::state::group_join_order_key(DID, 0x1234_5678))),
+        ("order row", hex::encode(JOIN_MEMBER)),
+    ]
+    .into_iter()
+    .collect();
+    pretty(&k)
+}
+
 /// A space blob ref (`sb`, its rev) and its CID-major twin (`sc`).
 fn space_blob_refs() -> Vec<u8> {
     let sid = vlpds::state::space_id(SPACE);
@@ -673,6 +689,7 @@ fn written() -> Vec<(&'static str, Vec<u8>)> {
         ("state/space_notice.json", space_notice()),
         ("state/space_removed.json", space_removed()),
         ("state/space_group_gen.json", space_group_gen()),
+        ("state/space_join_request.json", space_join_request()),
         ("state/space_blob_refs.json", space_blob_refs()),
         ("state/space_list.json", space_list()),
         ("control/node_lease.json", compact(&lease())),
@@ -1191,6 +1208,22 @@ async fn check(level: u32, name: &str, b: &[u8]) {
             let row = hex::decode(&k["row"]).unwrap();
             let gen = vlpds::space::rows::decode_group_gen(&row).unwrap();
             assert!(gen == 0x1234_5678 && vlpds::space::rows::encode_group_gen(gen) == row);
+        }
+        "state/space_join_request.json" => {
+            let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();
+            assert!(pretty(&k) == b);
+            let r = hex::decode(&k["join request sJ/ r"]).unwrap();
+            let q = hex::decode(&k["join order sJ/ q"]).unwrap();
+            for key in [&r, &q] {
+                assert_eq!(vlsync_store::keys::key_slot(key), Some(vlsync_store::slots::slot_of(DID)));
+                assert!(vlpds::state::is_space_key(key));
+            }
+            assert!(vlpds::state::group_join_request_key(DID, JOIN_MEMBER) == r);
+            assert!(vlpds::state::group_join_order_key(DID, 0x1234_5678) == q);
+            let row = hex::decode(&k["row"]).unwrap();
+            let decoded = vlpds::groups::join::RequestRow::decode(&row).unwrap();
+            assert!(decoded.seq == 0x1234_5678 && decoded.encode() == row);
+            assert!(hex::decode(&k["order row"]).unwrap() == JOIN_MEMBER.as_bytes());
         }
         "state/space_blob_refs.json" => {
             let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();

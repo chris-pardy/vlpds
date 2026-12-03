@@ -133,6 +133,25 @@ impl GroupView {
         }
     }
 
+    /// The group's record at `path` in `space` (its own repo there, any
+    /// space: meta, members, someone's inbox), with its CID.
+    pub async fn record_in(&self, space: &SpaceRef, path: &str) -> XResult<Option<(vlatproto::cid::Cid, Value)>> {
+        let k = state::space_record_key(&self.did, &state::space_id(&space.uri()), path);
+        let Some(v) = self.snap.get(k).await.map_err(XrpcError::from_err)? else { return Ok(None) };
+        let (cid, _) = state::record_value_parts(&v).map_err(XrpcError::from_err)?;
+        Ok(Some((cid, record_json(&v)?)))
+    }
+
+    /// The group's records of `collection` in `space`: `(rkey, value)`.
+    pub async fn records_in(&self, space: &SpaceRef, collection: &str) -> XResult<Vec<(String, Value)>> {
+        let sid = state::space_id(&space.uri());
+        let mut out = Vec::new();
+        for (path, v) in self.scan_records(&sid, collection).await? {
+            out.push((path[collection.len() + 1..].to_string(), record_json(&v)?));
+        }
+        Ok(out)
+    }
+
     /// `did`'s membership, if any.
     pub async fn membership(&self, did: &str) -> XResult<Option<Membership>> {
         let path = format!("{MEMBERSHIP}/{}", did_to_record_key(did));
