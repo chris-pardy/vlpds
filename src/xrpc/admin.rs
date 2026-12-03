@@ -753,6 +753,7 @@ async fn update_account_email(
     let missing = || invalid_request(format!("Account does not exist: {}", inp.account));
     let did = app.resolve_repo(&inp.account).await.map_err(|_| missing())?;
     let before = app.account(&did).await.map_err(|_| missing())?;
+    crate::groups::refuse_credentials(&before)?;
     set_email(&app, &did, &inp.email).await?;
     let domain = crate::mail::recipient_domain;
     let detail = json!({"domain": domain(&inp.email), "previousDomain": before.email.as_deref().map(domain)});
@@ -778,7 +779,7 @@ async fn update_account_password(
     if inp.password.len() > NEW_PASSWORD_MAX_LENGTH {
         return Err(invalid_request("Invalid password length."));
     }
-    ensure_account(&app, &inp.did).await?;
+    crate::groups::refuse_credentials(&ensure_account(&app, &inp.did).await?)?;
     super::server::change_password(&app, &inp.did, &inp.password).await?;
     let who = Who::of(&creds, inp.actor.as_deref(), ip);
     audit(&app, &who, "account.password", Some(&SubjectRef::account(&inp.did)), None, None, None).await?;

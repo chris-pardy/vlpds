@@ -1,0 +1,18 @@
+Atmosphere Groups lexicons (org.atgrp.*), copied unmodified from the spec:
+
+  repo:   https://tangled.org/atmospheregroups.org/spec
+  commit: 0885261c9cd1af80e89908571f926c2d0c71771f (Nov 27)
+  paths:  lexicons/org/atgrp/**/*.json
+
+plus com.atproto.label.record (label records in spaces, used by groups but not
+yet in the atproto main branch), copied unmodified from the reference group
+host:
+
+  repo:   https://github.com/bluesky-social/group-host
+  commit: 5d2e5d41437ce112ea5bbcbf0f6baaa3c20ec92d
+  path:   lexicons/upstream/com/atproto/label/record.json
+
+License: MIT (Atmosphere Groups contributors; bluesky-social/group-host). To
+update, copy from a newer commit, update this file, and re-bundle
+(lexicons/bundle.py). When re-bundling groups alone, replace only the org.atgrp.*
+entries and com.atproto.label.record.

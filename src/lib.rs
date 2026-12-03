@@ -16,6 +16,7 @@ pub mod derived;
 pub mod email_policy;
 pub mod federated;
 pub mod forward;
+pub mod groups;
 pub mod handle_domains;
 pub mod handle_policy;
 pub mod handle_resolver;

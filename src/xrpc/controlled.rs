@@ -200,6 +200,9 @@ async fn local_controller(app: &App, did: &str) -> XResult<Account> {
     if is_controlled(&a) {
         return Err(XrpcError::bad("InvalidRequest", "a controlled account can't control accounts"));
     }
+    if crate::groups::is_group(&a) {
+        return Err(XrpcError::bad("InvalidRequest", "a group can't control accounts"));
+    }
     Ok(a)
 }
 
@@ -402,6 +405,9 @@ async fn set_account_controllers(
     super::admin::require_admin(&creds)?;
     enabled(&app)?;
     let acct = app.account(&inp.did).await?;
+    if !inp.controllers.is_empty() {
+        crate::groups::refuse_credentials(&acct)?;
+    }
     let bad = |m: String| XrpcError::bad("InvalidRequest", m);
     let mut list: Vec<String> = Vec::new();
     for c in inp.controllers.iter().map(|c| c.trim()) {
@@ -414,6 +420,9 @@ async fn set_account_controllers(
         if let Some(a) = super::server::account_if_exists(&app, c).await? {
             if is_controlled(&a) {
                 return Err(bad(format!("{c} is a controlled account, which can't control accounts")));
+            }
+            if crate::groups::is_group(&a) {
+                return Err(bad(format!("{c} is a group, which can't control accounts")));
             }
         }
         if !list.iter().any(|x| x == c) {

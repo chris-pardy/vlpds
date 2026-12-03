@@ -85,6 +85,20 @@ fn policy_view(p: &Policy) -> (&'static str, String, String, String) {
             let app = format!("managing app {managing_app}");
             ("managedspace", app.clone(), app, "managing app".into())
         }
+        Policy::Group(g) => {
+            let roles = |f: fn(&crate::groups::model::Grant) -> bool| {
+                let r: Vec<&str> = g.grants.iter().filter(|x| f(x)).map(|x| x.role.as_str()).collect();
+                match r.is_empty() {
+                    true => "group".to_string(),
+                    false => format!("roles: {}", r.join(", ")),
+                }
+            };
+            let read = match g.public_read() {
+                true => "public".to_string(),
+                false => roles(|x| x.read()),
+            };
+            ("group", read, roles(|x| x.write()), "any".into())
+        }
     }
 }
 

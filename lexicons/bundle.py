@@ -1,10 +1,12 @@
-# Usage: python3 lexicons/bundle.py <atproto>/lexicons lexicons/spaces-alpha lexicons/bundle.json
-# Bundles every record lexicon from the lexicon dirs, every com.atproto.*
-# query/procedure (their params, inputs and outputs are validated:
-# src/lexicon.rs), plus the lexicons they reference (transitively), into
-# one JSON object {nsid: doc}. A later dir's document replaces an earlier
-# one's: lexicons/spaces-alpha holds the Spaces lexicons, vendored from
-# the reference's permissioned-data branch (lexicons/spaces-alpha/SOURCE).
+# Usage: python3 lexicons/bundle.py <atproto>/lexicons lexicons/spaces-alpha lexicons/atgrp lexicons/bundle.json
+# Bundles every record, space type and permission set lexicon from the
+# lexicon dirs, every com.atproto.* and org.atgrp.* query/procedure (their
+# params, inputs and outputs are validated: src/lexicon.rs), plus the
+# lexicons they reference (transitively), into one JSON object {nsid: doc}.
+# A later dir's document replaces an earlier one's: lexicons/spaces-alpha
+# holds the Spaces lexicons, vendored from the reference's permissioned-data
+# branch (lexicons/spaces-alpha/SOURCE); lexicons/atgrp the Atmosphere
+# Groups lexicons (lexicons/atgrp/SOURCE).
 import json, os, sys
 roots = sys.argv[1:-1]; out = sys.argv[-1]
 docs = {}
@@ -26,9 +28,11 @@ def refs(node, base, acc):
     elif isinstance(node, list):
         for v in node: refs(v, base, acc)
 def main_type(d): return d.get('defs', {}).get('main', {}).get('type')
-want = [i for i, d in docs.items() if main_type(d) == 'record']
+# org.atgrp.policy (an object: the group space policy) is wanted as well
+want = [i for i, d in docs.items()
+        if main_type(d) in ('record', 'space', 'permission-set') or i.startswith('org.atgrp.')]
 methods = [i for i, d in docs.items()
-           if i.startswith('com.atproto.') and main_type(d) in ('query', 'procedure')]
+           if i.startswith(('com.atproto.', 'org.atgrp.')) and main_type(d) in ('query', 'procedure')]
 seen = set(); stack = want + methods
 while stack:
     i = stack.pop()

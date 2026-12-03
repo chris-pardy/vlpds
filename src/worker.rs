@@ -2462,14 +2462,20 @@ fn process_reqs(
 /// in order with its takedowns and deactivations.
 fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: u64) -> anyhow::Result<()> {
     use crate::space::repo::{self as sr, SpaceAck, SpaceError, SpaceOp};
-    let sr::SpaceReq { did, uri, sid, op, spaces, reply, permit } = r;
+    let sr::SpaceReq { did, uri, sid, op, spaces, reply, permit, group } = r;
     drop(permit);
     let status = st.account.status.clone();
     if status.as_deref() == Some("deleted") {
         let _ = reply.send(Err(WriteError::RepoNotFound.into()));
         return Ok(());
     }
-    let (muts, on_ack): (Vec<Mutation>, Box<dyn FnOnce() -> SpaceAck + Send>) = match op {
+    // a group op checked against a generation since moved: refused before
+    // the op touches the held state
+    if let Err(e) = sr::check_group(st.spaces_mut(), group) {
+        let _ = reply.send(Err(e));
+        return Ok(());
+    }
+    let (mut muts, on_ack): (Vec<Mutation>, Box<dyn FnOnce() -> SpaceAck + Send>) = match op {
         SpaceOp::Write { writes } => {
             if let Some(s) = status {
                 let _ = reply.send(Err(WriteError::RepoInactive(s).into()));
@@ -2766,6 +2772,9 @@ fn process_space(st: &mut RepoState, r: crate::space::repo::SpaceReq, clock_id: 
             }
         }
     };
+    // in the op's own entry; one that writes nothing (a removeMembers of
+    // non-members gets here with no mutation) doesn't bump
+    sr::bump_group(st.spaces_mut(), &did, group, &mut muts);
     let entry = LogEntry {
         shard: st.partition.id,
         frames: Vec::new(),

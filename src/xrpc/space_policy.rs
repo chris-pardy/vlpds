@@ -140,6 +140,14 @@ pub(super) async fn authorize_repo(
                     })?;
             Ok(if access == "read" { read } else { write })
         }
+        Policy::Group(policy) => {
+            let view = crate::groups::view::GroupView::load(app, &space.authority).await?;
+            let access = match access {
+                "read" => crate::groups::perms::Access::Read,
+                _ => crate::groups::perms::Access::Write,
+            };
+            view.space_access(policy, repo, access).await
+        }
     }
 }
 

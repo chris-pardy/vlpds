@@ -174,6 +174,9 @@ pub struct Config {
     /// AT Protocol Spaces (`--spaces`; src/space). Their NSIDs are never
     /// proxied: one without a handler answers 501.
     pub spaces: bool,
+    /// Atmosphere Groups (`--groups`; src/groups): group accounts and their
+    /// `org.atgrp.*` methods. Needs `spaces`.
+    pub groups: bool,
     /// Most records an account's repo in one space holds.
     pub space_repo_max_records: u64,
     /// How long space oplog rows are kept. None: forever.
@@ -380,6 +383,7 @@ impl Default for Config {
             trusted_device_days: crate::xrpc::DEFAULT_TRUST_DAYS,
             resolve_lexicons: None,
             spaces: false,
+            groups: false,
             space_repo_max_records: crate::space::DEFAULT_MAX_RECORDS,
             space_oplog_retention: Some(crate::space::retention::DEFAULT_RETENTION),
             max_import_bytes: crate::xrpc::DEFAULT_MAX_IMPORT_BYTES,
@@ -405,6 +409,9 @@ impl Default for Config {
 }
 
 pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
+    if cfg.groups && !cfg.spaces {
+        anyhow::bail!("--groups needs --spaces: a group's records live in spaces");
+    }
     let ui = Arc::new(xrpc::WebUi::load(cfg.ui_dir.as_deref())?);
     let plan = crate::memory::init(cfg.memory_plan()?);
     let (caps, budget) = crate::caches::resolve(

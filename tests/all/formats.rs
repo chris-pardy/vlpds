@@ -411,6 +411,17 @@ fn space_removed() -> Vec<u8> {
     pretty(&k)
 }
 
+/// An account's group generation (`sV`): its key and row.
+fn space_group_gen() -> Vec<u8> {
+    let k: BTreeMap<&str, String> = [
+        ("space group generation sV/", hex::encode(vlpds::state::space_group_gen_key(DID))),
+        ("row", hex::encode(vlpds::space::rows::encode_group_gen(0x1234_5678))),
+    ]
+    .into_iter()
+    .collect();
+    pretty(&k)
+}
+
 /// A space blob ref (`sb`, its rev) and its CID-major twin (`sc`).
 fn space_blob_refs() -> Vec<u8> {
     let sid = vlpds::state::space_id(SPACE);
@@ -661,6 +672,7 @@ fn written() -> Vec<(&'static str, Vec<u8>)> {
         ("state/space_registration.json", space_registration()),
         ("state/space_notice.json", space_notice()),
         ("state/space_removed.json", space_removed()),
+        ("state/space_group_gen.json", space_group_gen()),
         ("state/space_blob_refs.json", space_blob_refs()),
         ("state/space_list.json", space_list()),
         ("control/node_lease.json", compact(&lease())),
@@ -1168,6 +1180,17 @@ async fn check(level: u32, name: &str, b: &[u8]) {
             let row = hex::decode(&k["row"]).unwrap();
             let r = vlpds::space::rows::WriterRow::decode_removed(&row).unwrap();
             assert!(r.removed && r.encode() == row);
+        }
+        "state/space_group_gen.json" => {
+            let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();
+            assert!(pretty(&k) == b);
+            let key = hex::decode(&k["space group generation sV/"]).unwrap();
+            assert_eq!(vlsync_store::keys::key_slot(&key), Some(vlsync_store::slots::slot_of(DID)));
+            assert!(vlpds::state::is_space_key(&key));
+            assert!(vlpds::state::space_group_gen_key(DID) == key);
+            let row = hex::decode(&k["row"]).unwrap();
+            let gen = vlpds::space::rows::decode_group_gen(&row).unwrap();
+            assert!(gen == 0x1234_5678 && vlpds::space::rows::encode_group_gen(gen) == row);
         }
         "state/space_blob_refs.json" => {
             let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();
