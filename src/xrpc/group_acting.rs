@@ -179,7 +179,7 @@ pub(super) async fn space_writes(
             stored.push(view.record(&sref, &format!("{collection}/{rkey}")).await?);
         }
         // the batch (and its lexicons) is not Send: judged with no await
-        let judge = || -> XResult<()> {
+        let judge = || -> XResult<crate::groups::check::Effects> {
             let mut batch = Batch::new(group, &sref, Some(&held), view.roles.clone(), memberships, &Bundled, now_ms());
             for ((w, value), stored) in writes.iter().zip(&values).zip(stored) {
                 let (collection, rkey) = write_path(w);
@@ -193,14 +193,18 @@ pub(super) async fn space_writes(
                 };
                 batch.write(action, collection, rkey, stored.as_ref(), value.as_ref()).map_err(check_error)?;
             }
-            batch.finish().map_err(check_error)?;
-            Ok(())
+            batch.finish().map_err(check_error)
         };
-        judge()?;
+        let effects = judge()?;
         let guard = GroupGuard { expect: view.gen, bump };
-        submit_space_guarded(app, group, space, SpaceOp::Write { writes: writes.clone() }, guard).await
+        let ack = submit_space_guarded(app, group, space, SpaceOp::Write { writes: writes.clone() }, guard).await?;
+        Ok((ack, effects))
     })
     .await?;
+    let (ack, effects) = ack;
+    // join requests answered by a membership, invites spent by a join or a
+    // removal
+    crate::groups::join::follow_up(app, group, &effects).await;
     if bump {
         follow_now(app, group).await;
     }

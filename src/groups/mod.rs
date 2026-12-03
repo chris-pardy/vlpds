@@ -10,6 +10,7 @@
 
 pub mod check;
 pub mod gen;
+pub mod join;
 pub mod model;
 pub mod perms;
 pub mod view;

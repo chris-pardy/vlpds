@@ -76,6 +76,7 @@ mod go_checker;
 mod group_gen;
 mod groups;
 mod groups_acting;
+mod groups_join;
 mod ha_auth;
 mod ha_liveness;
 mod handle_domains;

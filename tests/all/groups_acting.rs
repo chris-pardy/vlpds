@@ -825,3 +825,39 @@ fn text(html: &str) -> String {
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
+
+/// The group-side join methods over a real group session: an admin signed in
+/// as the group lists and denies a join request; a plain member can't, and
+/// the scope must hold the method for this service's `#atgrp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admin_answers_join_requests_as_the_group() {
+    let s = spawn_groups().await;
+    let alice = person(&s, "jralice").await;
+    let carol = person(&s, "jrcarol").await;
+    let dave = person(&s, "jrdave").await;
+    let g = create_group(&s, &alice.did).await;
+    let boss = as_member(&s, &alice, &g).await;
+    membership(&boss, &g, &carol.did, &["member"]).await.ok();
+    let input = vlpds::groups::join::RequestJoinIn { group: g.did.clone(), invite: None, message: None };
+    assert!(vlpds::groups::join::request_join(&s.app, &dave.did, &input).await.is_ok());
+
+    let aud = format!("{}%23atgrp", s.pds_did().await);
+    let rpc = |m: &str| format!("rpc:org.atgrp.{m}?aud={aud}");
+    let scope = format!("{ALL} {} {}", rpc("listJoinRequests"), rpc("denyJoinRequest"));
+    let admin = sign_in_as(&s, &alice, &g, &scope).await.client;
+    let list = admin.get("org.atgrp.listJoinRequests", &[]).await.ok();
+    assert_eq!(list["requests"][0]["member"], json!(dave.did), "{list}");
+
+    // without the method in its scope, or without the roles
+    // (ALL's transition:generic holds every method)
+    let narrow = sign_in_as(&s, &alice, &g, "atproto repo:*").await.client;
+    narrow.get("org.atgrp.listJoinRequests", &[]).await.err(403, "ScopeMissingError");
+    let plain = sign_in_as(&s, &carol, &g, &scope).await.client;
+    // her roles hold neither method, so consent withheld them from the token
+    assert!(!plain.scope.contains("listJoinRequests"), "{}", plain.scope);
+    plain.get("org.atgrp.listJoinRequests", &[]).await.err(403, "ScopeMissingError");
+
+    admin.post("org.atgrp.denyJoinRequest", json!({"member": dave.did})).await.ok();
+    let list = admin.get("org.atgrp.listJoinRequests", &[]).await.ok();
+    assert_eq!(list["requests"], json!([]));
+}

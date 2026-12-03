@@ -181,6 +181,74 @@ host brings the rest into line before it answers:
 It is idempotent, and runs for every group hosted on a node when the node
 starts, so a crash midway is put right then.
 
+## Joining, leaving and invites
+
+How someone joins depends on the group's `joinPolicy` (its
+`org.atgrp.config/self`):
+
+| Policy | `org.atgrp.requestJoin` |
+|---|---|
+| `open` | admitted at once |
+| `approval` (default) | a pending request, which the group answers |
+| `invite` | `JoinClosed`, unless the group has invited them |
+
+An invite admits its recipient under any policy. Admitting writes the
+person's `org.atgrp.membership` in the members space with the group's
+default roles (the `member` role of a new group), as the host, checked like
+any membership change. The person's own `org.atgrp.confirmation` is theirs
+to write.
+
+People call these methods as themselves, from any PDS:
+
+| Method | What it does | Refusals |
+|---|---|---|
+| `org.atgrp.requestJoin` (`group`, `invite?`, `message?`) | admits (answering the membership's `uri` and `cid`) or queues a request (answering it); asking again answers the same | `GroupNotFound`, `RepoDeactivated`, `RepoTakendown`, `InvalidInvite`, `JoinClosed` |
+| `org.atgrp.cancelJoinRequest` (`group`) | withdraws their pending request | `JoinRequestNotFound` |
+| `org.atgrp.leaveGroup` (`group`) | deletes their membership | `NotAMember`; `LastConfigurer` for the group's last admin |
+
+Their PDS reaches this server with `atproto-proxy: <service DID>#atgrp`,
+signing a service-auth token for them. The token's audience must be this
+server's DID (or `<DID>#atgrp`) and its `lxm` the method. A token without
+`lxm` is refused, and each token is accepted once (by its `jti`). From a
+session on this server, the same `atproto-proxy` header is served here
+directly, as the session's account, when its scopes allow
+`rpc:<method>?aud=<service DID>#atgrp`. A header naming another group host
+is passed on like any proxied call. Each call counts against the caller's
+`space-write-hour` and `space-write-day` limits as a created record does.
+
+### Join requests
+
+A pending request is a private row of the group's (`sJ`, see
+[Storage](#storage)), never a record, so only the group reads it. Members
+whose roles hold `org.atgrp.authManageMembers` (the `admin` role does)
+answer requests, acting as the group:
+
+- `org.atgrp.listJoinRequests` lists them newest first, `limit` (1 to 100,
+  default 50) at a time, with a `cursor` for the next page
+  (`InvalidCursor` if malformed).
+- Approving a request is writing the person's membership. The request is
+  deleted when the membership is written.
+- `org.atgrp.denyJoinRequest` (`member`) deletes one
+  (`JoinRequestNotFound` if there is none).
+
+### Invites
+
+The group invites someone by writing an `org.atgrp.invite` record
+(`createdAt`, an optional `expiresAt` in the future, an optional `message`)
+in their inbox, the space `at:space/<their DID>/org.atgrp.inbox/self`.
+Writing one takes `authManageMembers`. The inbox belongs to the invitee
+and lives on their PDS: a memberspace with `publicWrite`, which they make
+themselves (here, `com.atproto.space.createSpace` with
+`spaceType: org.atgrp.inbox` and `skey: self`). The group's copy of the
+invite stays on the group's server, in the group's own repo for that
+space, so an invite can be written before the inbox exists.
+
+`requestJoin` with `invite` (the invite's URI) checks that it is one of
+this group's unexpired invites in the caller's own inbox (`InvalidInvite`
+otherwise). Without `invite`, any such invite admits. Deleting the record
+revokes the invite. Once someone joins or is put out, the group's invites
+in their inbox are deleted.
+
 ## Storage
 
 Outside Spaces' own rows:
@@ -191,6 +259,8 @@ Outside Spaces' own rows:
 - `grpcred/{expiry}/{jti}` (private, on the group): the space credentials
   issued for the group's spaces, so the follow-up can revoke those whose
   holder lost access.
+- `sJ/{group}\0r{member}` and `sJ/{group}\0q{order}`: the group's pending
+  join requests and their order, newest first.
 - OAuth sessions and remembered consent for a group carry the member.
 
 And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
@@ -242,7 +312,6 @@ Known differences:
 
 ## What's not here yet
 
-- `org.atgrp.requestJoin`, `leaveGroup`, join requests and invites.
 - Moderation (`org.atgrp.mod.*`).
 - Deactivating, deleting and moving groups, and the account page's Groups
   screens.

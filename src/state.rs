@@ -50,6 +50,12 @@
 //! sN/{auth}\0{sid}{service}         -> a registerNotify registration (read only, dropped once expired)
 //! sD/{auth}\0{sid}{service}         -> a notifySpaceDeleted retry (read only, dropped once expired)
 //!
+//! Per account, in its slot (`--groups`, `crate::groups`):
+//!
+//! sV/{did}\0                       -> the group generation, u64 BE (`crate::space::repo::GroupGuard`)
+//! sJ/{group}\0r{member}            -> a pending join request (JSON: seq, createdAt, message?)
+//! sJ/{group}\0q{!seq u64 BE}       -> its member: the requests newest first (`seq` inverted)
+//!
 //! `{reg id}` is [`registration_id`]. A writer is in `sW` or `sX`, never
 //! both. The newer families are ones a build before them never reads, so
 //! it can run over a bucket that has them.
@@ -226,9 +232,12 @@ pub const SPACE_REG_FAMILY: &[u8] = b"sG/";
 pub const SPACE_NOTICE_FAMILY: &[u8] = b"sE/";
 /// One row per account, [`space_group_gen_key`]: the group generation.
 pub const SPACE_GROUP_GEN_FAMILY: &[u8] = b"sV/";
+/// A group's pending join requests ([`group_join_request_key`],
+/// [`group_join_order_key`]): private host rows, never records.
+pub const SPACE_JOIN_FAMILY: &[u8] = b"sJ/";
 
 /// Every Spaces family: rows that must never reach a firehose frame.
-pub const SPACE_FAMILIES: [&[u8]; 17] = [
+pub const SPACE_FAMILIES: [&[u8]; 18] = [
     SPACE_HEAD_FAMILY,
     SPACE_RECORD_FAMILY,
     SPACE_OPLOG_FAMILY,
@@ -246,6 +255,7 @@ pub const SPACE_FAMILIES: [&[u8]; 17] = [
     SPACE_REG_FAMILY,
     SPACE_NOTICE_FAMILY,
     SPACE_GROUP_GEN_FAMILY,
+    SPACE_JOIN_FAMILY,
 ];
 
 /// Why an account is listed under a space URI in `sL/`.
@@ -417,6 +427,25 @@ pub fn space_deleted_key(authority: &str, sid: &SpaceId, service: &str) -> Vec<u
 /// deletion's sweep of [`SPACE_FAMILIES`] takes it, a space's doesn't.
 pub fn space_group_gen_key(did: &str) -> Vec<u8> {
     space_did_prefix(SPACE_GROUP_GEN_FAMILY, did)
+}
+
+/// `sJ/{group}\0r{member}`: `member`'s pending request to join `group`
+/// (`crate::groups::join::RequestRow`). In the group's slot, under the
+/// family's prefix for the group ([`space_did_prefix`]), so deleting the
+/// group sweeps it.
+pub fn group_join_request_key(group: &str, member: &str) -> Vec<u8> {
+    keyed(group, SPACE_JOIN_FAMILY, &[group.as_bytes(), b"\0r", member.as_bytes()])
+}
+
+/// `sJ/{group}\0q{!seq}` -> the member: the order index of [`group_join_request_key`],
+/// `seq` inverted so a forward scan reads the newest request first.
+pub fn group_join_order_key(group: &str, seq: u64) -> Vec<u8> {
+    keyed(group, SPACE_JOIN_FAMILY, &[group.as_bytes(), b"\0q", &(u64::MAX - seq).to_be_bytes()])
+}
+
+/// `sJ/{group}\0q`: every [`group_join_order_key`] of `group`.
+pub fn group_join_order_prefix(group: &str) -> Vec<u8> {
+    keyed(group, SPACE_JOIN_FAMILY, &[group.as_bytes(), b"\0q"])
 }
 
 /// The CID is in its string form, as in `b/`, so listBlobs pages in the
