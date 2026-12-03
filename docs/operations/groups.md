@@ -249,6 +249,57 @@ otherwise). Without `invite`, any such invite admits. Deleting the record
 revokes the invite. Once someone joins or is put out, the group's invites
 in their inbox are deleted.
 
+## Moderation
+
+Each group is its own moderation service: reports come in, and the group
+answers with labels, as the reference host has it. Labels are
+`com.atproto.label.record` records the group writes in its own repo, in the
+space their subject is in (an account's in the members space), so exactly
+those who read a subject read its labels. Deleting one negates it. The
+group's `org.atgrp.labeler/self` record in the members space lists the
+report reasons, subject types (`account`, `record`) and record collections
+it takes; without one, or without a list, it takes them all.
+
+Behind that, the server keeps the group's moderation queue and its
+history, private rows of the group's (`sY`, see [Storage](#storage)) that
+never leave this server. A *subject* is an account (a DID) or a record in
+one of the group's spaces (its `at:space/...` URI). It is `open` or
+`resolved`, may carry moderators' tags (`[a-z-]+`, such as `escalated`),
+and counts its reports. Its history holds every report, appeal, status
+change, note, tag change, label written or deleted, and ejection.
+
+People call these as themselves, from any PDS, as they call the
+[joining methods](#joining-leaving-and-invites) (service auth for the
+method, or `atproto-proxy: <service DID>#atgrp` from a session here):
+
+| Method | What it does | Refusals |
+|---|---|---|
+| `org.atgrp.mod.submitReport` (`group`, `subject`, `cid?`, `reasonType`, `reason?`, `rule?`) | files a report: opens the subject, or reopens it, and counts it. `rule` cites one of the group's `org.atgrp.rule` records | `GroupNotFound`; `InvalidSubject` when the subject isn't the group's or is in a space the reporter can't read; `InvalidRequest` for a reason, subject type or collection the labeler doesn't take, or a rule the group doesn't have |
+| `org.atgrp.mod.submitAppeal` (`group`, `subject`, `note?`) | appeals a label on the caller's account or record, or the caller's ejection: reopens the subject | `InvalidSubject` (not theirs); `NotAppealable` (no unexpired label, and no ejection) |
+| `org.atgrp.mod.querySelfHistory` (`group`, `subject?`, `sort?`, `limit?`, `cursor?`) | the caller's own history: appeals, status changes, labels and ejections on their account and records, without reports, notes, tags or who acted | `InvalidSubject`, `InvalidCursor` |
+
+Appeals and the self history work for former members too.
+
+Members whose roles hold `org.atgrp.authModerate` work the queue, acting as
+the group:
+
+- `org.atgrp.mod.querySubjects` lists subjects, `oldest` (default),
+  `newest` or latest `updated` first, filtered by `status` and by `tags`
+  (any of them).
+- `org.atgrp.mod.querySubjectHistory` lists a subject's events, `newest`
+  (default) or `oldest` first, naming who acted (`cid`: only those about
+  that version of a record).
+- `org.atgrp.mod.updateSubject` resolves or reopens a subject, adds a
+  note (seen only by moderators), and adds or removes tags. A subject
+  nobody reported or appealed is `SubjectNotFound`.
+
+Each pages `limit` (1 to 100, default 50) at a time with a `cursor`
+(`InvalidCursor` if malformed); an account the group never had is
+`InvalidSubject`. Labeling is writing label records as the group, not one
+of these methods, and labeling alone puts nothing in the queue. A
+membership a moderator deletes is an *ejection*, which the history keeps
+and the ejected person may appeal; leaving the group isn't one.
+
 ## Storage
 
 Outside Spaces' own rows:
@@ -261,6 +312,10 @@ Outside Spaces' own rows:
   holder lost access.
 - `sJ/{group}\0r{member}` and `sJ/{group}\0q{order}`: the group's pending
   join requests and their order, newest first.
+- `sY/{group}\0...`: the group's moderation queue and history. Each
+  subject (`s`) with its place in the queue's three orders (`c`, `n`,
+  `u`), and each event (`e`) indexed by its subject (`h`) and by the
+  account it concerns (`o`). Deleting the group deletes them.
 - OAuth sessions and remembered consent for a group carry the member.
 
 And `sV/{group}\0`, the group's *generation*. It counts changes to the group's roles, memberships and spaces.
@@ -312,7 +367,6 @@ Known differences:
 
 ## What's not here yet
 
-- Moderation (`org.atgrp.mod.*`).
 - Deactivating, deleting and moving groups, and the account page's Groups
   screens.
 - On a cluster, the sign-in chooser and consent read a group's records only

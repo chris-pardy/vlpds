@@ -517,11 +517,20 @@ async fn space_host_target(req: Request) -> Result<(Request, Option<String>), Re
     Ok((req, did))
 }
 
-/// A group's person methods (`crate::groups::join`) run at the owner of
-/// the group in their `group` input (a person's service JWT names no
-/// account here): the group generation guard isn't forwarded.
+/// A group's person methods (`crate::groups::join`, `moderation`) run at
+/// the owner of the group in their `group` input (the query of a GET; a
+/// person's service JWT names no account here): the group generation
+/// guard isn't forwarded.
 #[allow(clippy::result_large_err)]
 async fn group_target(req: Request) -> Result<(Request, Option<String>), Response> {
+    if req.method() != Method::POST {
+        let group = req.uri().query().unwrap_or("").split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == "group").then(|| percent_decode(v))
+        });
+        let did = group.filter(|g| g.starts_with("did:")).or_else(|| token_sub(&req));
+        return Ok((req, did));
+    }
     let (req, raw) = buffer(req).await?;
     #[derive(Deserialize)]
     struct GroupField<'a> {
@@ -541,7 +550,10 @@ async fn xrpc_target(
     req: Request,
 ) -> Result<(Request, Option<String>), Response> {
     let nsid = req.uri().path().strip_prefix("/xrpc/").unwrap_or("");
-    if app.is_some_and(|a| a.config.groups) && crate::groups::join::PERSON_METHODS.contains(&nsid) {
+    if app.is_some_and(|a| a.config.groups)
+        && (crate::groups::join::PERSON_METHODS.contains(&nsid)
+            || crate::groups::moderation::PERSON_METHODS.contains(&nsid))
+    {
         return group_target(req).await;
     }
     if !nsid.starts_with("com.atproto.") && !nsid.starts_with("vlpds.") {

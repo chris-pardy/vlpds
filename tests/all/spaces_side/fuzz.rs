@@ -35,7 +35,7 @@ const CHECK_EVERY: usize = 25;
 /// Every s* family, C5's blob refs included; all keyed `{fam}{did}\0...`.
 const SPACE_FAMILIES: &[&[u8]] = &[
     b"sH/", b"sR/", b"sO/", b"sP/", b"sS/", b"sM/", b"sW/", b"sQ/", b"sN/", b"sX/", b"sG/", b"sE/", b"sV/", b"sJ/",
-    b"sb/", b"sc/",
+    b"sY/", b"sb/", b"sc/",
 ];
 
 #[derive(Clone, Copy, Default)]

@@ -861,3 +861,68 @@ async fn an_admin_answers_join_requests_as_the_group() {
     let list = admin.get("org.atgrp.listJoinRequests", &[]).await.ok();
     assert_eq!(list["requests"], json!([]));
 }
+
+/// A moderator works the moderation queue through a group session (src/groups/moderation.rs):
+/// labels and an ejection they write as the group go in the history,
+/// under their name, and the queue methods take both the `rpc:` scope and
+/// the roles (vivarium "moderation" with OAuth).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moderator_works_the_queue_as_the_group() {
+    let s = spawn_groups().await;
+    let alice = person(&s, "mqalice").await;
+    let bob = person(&s, "mqbob").await;
+    let carol = person(&s, "mqcarol").await;
+    let dave = person(&s, "mqdave").await;
+    let g = create_group(&s, &alice.did).await;
+    let boss = as_member(&s, &alice, &g).await;
+    let moderator = json!({
+        "permissions": ["include:org.atgrp.authModerate", "space:*?collection=com.atproto.label.record"],
+        "canAssign": ["member"],
+    });
+    role(&boss, &g, "moderator", moderator).await.ok();
+    membership(&boss, &g, &carol.did, &["moderator", "member"]).await.ok();
+    membership(&boss, &g, &bob.did, &["member"]).await.ok();
+    membership(&boss, &g, &dave.did, &["member"]).await.ok();
+
+    let aud = format!("{}%23atgrp", s.pds_did().await);
+    let rpc = |m: &str| format!("rpc:org.atgrp.mod.{m}?aud={aud}");
+    let scope = format!("{ALL} {} {} {}", rpc("querySubjects"), rpc("querySubjectHistory"), rpc("updateSubject"));
+    let m = sign_in_as(&s, &carol, &g, &scope).await.client;
+    assert!(m.scope.contains("org.atgrp.mod.querySubjects"), "{}", m.scope);
+
+    // a label on bob's account, then his ejection, as the group
+    let label = json!({"uri": bob.did, "val": "!warn", "cts": now()});
+    let made = m.put_record(&g.members(), "com.atproto.label.record", "3jzfcijpj2z2a", label).await.ok();
+    assert!(made["uri"].as_str().unwrap().ends_with("/com.atproto.label.record/3jzfcijpj2z2a"), "{made}");
+    m.delete_record(&g.members(), "org.atgrp.membership", &bob.did).await.ok();
+    let input = vlpds::groups::moderation::ReportIn {
+        group: g.did.clone(),
+        subject: bob.did.clone(),
+        reason_type: "org.atgrp.mod.defs#reasonRude".into(),
+        ..Default::default()
+    };
+    vlpds::groups::moderation::submit_report(&s.app, &alice.did, &input).await.map_err(|e| e.message).unwrap();
+
+    let queue = m.get("org.atgrp.mod.querySubjects", &[]).await.ok();
+    assert_eq!(queue["subjects"][0]["subject"], json!(bob.did), "{queue}");
+    assert_eq!(queue["subjects"][0]["status"], "open");
+    let h = m.get("org.atgrp.mod.querySubjectHistory", &[("subject", &bob.did), ("sort", "oldest")]).await.ok();
+    let events = h["events"].as_array().unwrap();
+    let kinds: Vec<&str> = events.iter().map(|e| e["event"]["$type"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["org.atgrp.mod.defs#labelEvent", "org.atgrp.mod.defs#ejectEvent", "org.atgrp.mod.defs#reportEvent"]
+    );
+    let by: Vec<&J> = events.iter().map(|e| &e["createdBy"]).collect();
+    assert_eq!(by, [&json!(carol.did), &json!(carol.did), &json!(alice.did)]);
+    let done = m.post("org.atgrp.mod.updateSubject", json!({"subject": bob.did, "status": "resolved"})).await.ok();
+    assert_eq!(done["status"], "resolved");
+
+    // without the methods in its scope, or without the roles; a person's own session
+    let narrow = sign_in_as(&s, &carol, &g, "atproto repo:*").await.client;
+    narrow.get("org.atgrp.mod.querySubjects", &[]).await.err(403, "ScopeMissingError");
+    let plain = sign_in_as(&s, &dave, &g, &scope).await.client;
+    assert!(!plain.scope.contains("querySubjects"), "{}", plain.scope);
+    plain.get("org.atgrp.mod.querySubjects", &[]).await.err(403, "ScopeMissingError");
+    carol.get("org.atgrp.mod.querySubjects", &[]).await.err(403, "Forbidden");
+}

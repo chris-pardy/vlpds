@@ -205,6 +205,8 @@ pub(super) async fn space_writes(
     // join requests answered by a membership, invites spent by a join or a
     // removal
     crate::groups::join::follow_up(app, group, &effects).await;
+    // labels written or deleted, memberships a member deleted (ejections)
+    crate::groups::moderation::record_effects(app, group, Some(&actor.member), &effects).await;
     if bump {
         follow_now(app, group).await;
     }
