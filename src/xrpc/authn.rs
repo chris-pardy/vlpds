@@ -661,16 +661,7 @@ async fn issuer_key(app: &App, iss: &str, fresh: bool) -> XResult<String> {
         .resolve(did)
         .await
         .map_err(|_| service_auth_err("AuthenticationRequired", "could not resolve iss did"))?;
-    let full = format!("{did}#{key_id}");
-    let short = format!("#{key_id}");
-    doc.get("verificationMethod")
-        .and_then(|v| v.as_array())
-        .and_then(|ms| {
-            ms.iter().find_map(|m| {
-                let id = m.get("id")?.as_str()?;
-                (id == full || id == short).then(|| m.get("publicKeyMultibase")?.as_str().map(String::from))?
-            })
-        })
+    crate::plc::method_key(&doc, key_id)
         .ok_or_else(|| service_auth_err("AuthenticationRequired", "missing or bad key in did doc"))
 }
 
@@ -852,16 +843,8 @@ async fn space_token_key(app: &App, iss: &str, fresh: bool) -> XResult<String> {
         .resolve(iss)
         .await
         .map_err(|_| space_auth_err("BadJwtIss", format!("could not resolve DID: {iss}")))?;
-    let (full, short) = (format!("{iss}#atproto"), "#atproto");
-    doc.get("verificationMethod")
-        .and_then(|v| v.as_array())
-        .and_then(|ms| {
-            ms.iter().find_map(|m| {
-                let id = m.get("id")?.as_str()?;
-                (id == full || id == short)
-                    .then(|| m.get("publicKeyMultibase")?.as_str().map(|k| format!("did:key:{k}")))?
-            })
-        })
+    crate::plc::method_key(&doc, "atproto")
+        .map(|k| format!("did:key:{k}"))
         .ok_or_else(|| space_auth_err("BadJwtIss", format!("missing or bad key (#atproto) in did doc: {iss}")))
 }
 

@@ -74,18 +74,33 @@ struct Stub {
 
 impl Stub {
     async fn new() -> Stub {
+        Self::serve(false).await
+    }
+
+    /// Its document lists `#atproto` in the legacy form, as did-method-plc
+    /// 0.0.1 (the reference dev-env's PLC) serves keys:
+    /// `EcdsaSecp256k1VerificationKey2019`, the bare uncompressed point.
+    async fn legacy() -> Stub {
+        Self::serve(true).await
+    }
+
+    async fn serve(legacy: bool) -> Stub {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let (base, did) = (format!("http://{addr}"), format!("did:web:127.0.0.1%3A{}", addr.port()));
         let key = vlatproto::crypto::Keypair::generate();
+        let method = match legacy {
+            false => json!({"id": format!("{did}#atproto"), "type": "Multikey", "controller": did,
+                "publicKeyMultibase": key.public_multibase()}),
+            true => {
+                let point = secp256k1::PublicKey::from_slice(&key.public_key_sec1()).unwrap().serialize_uncompressed();
+                json!({"id": "#atproto", "type": "EcdsaSecp256k1VerificationKey2019", "controller": did,
+                    "publicKeyMultibase": format!("z{}", bs58::encode(point).into_string())})
+            }
+        };
         let doc = json!({
             "id": did,
-            "verificationMethod": [{
-                "id": format!("{did}#atproto"),
-                "type": "Multikey",
-                "controller": did,
-                "publicKeyMultibase": key.public_multibase(),
-            }],
+            "verificationMethod": [method],
             "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": base}],
         });
         let notifies: Arc<Mutex<Vec<J>>> = Default::default();
@@ -211,6 +226,26 @@ async fn expired_credential_falls_out_of_the_cache() {
     let forged = format!("{}x", stub.credential(&space, &holder, "forged", 0, 600));
     signed_get_as(&m.srv.http, &holder, &s.url, "com.atproto.space.getRecord", &q, &forged, &m.did).await.client_err();
     assert!(spaces(&s).credentials.is_empty());
+}
+
+/// An authority whose DID document lists its key in the legacy 2019 form
+/// (seen against the reference group host's harness, whose PLC serves
+/// them): its credentials and its service auth verify as a Multikey
+/// authority's do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_with_a_legacy_key_form_verifies() {
+    let stub = Stub::legacy().await;
+    let s = spawn().await;
+    let m = SpaceClient::new(&s, "scl", ANY_SCOPE).await;
+    let space = stub.space("main");
+    m.create_record(&space, COLL, Some("r"), rec("x")).await.ok();
+    let holder = Holder::new();
+    let cred = stub.credential(&space, &holder, "l1", 0, 600);
+    let q = record_q(&space, &m.did, "r");
+    let read = || signed_get_as(&m.srv.http, &holder, &s.url, "com.atproto.space.getRecord", &q, &cred, &m.did);
+    read().await.ok();
+    revoke(&s, &stub.service_jwt(&m.did, REVOKE), &space, &["l1"]).await.ok();
+    read().await.err(401, "CredentialRevoked");
 }
 
 /// notifyCredentialsRevoked: the authority revokes by jti, scoped to its
