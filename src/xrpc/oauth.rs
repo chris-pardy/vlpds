@@ -88,6 +88,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize/no-account", post(authorize_no_account))
         .route("/oauth/authorize/select", post(authorize_select))
         .route("/oauth/authorize/act-as", post(authorize_act_as))
+        .route("/oauth/authorize/create-group", post(authorize_create_group))
         .route("/oauth/authorize/consent", post(authorize_consent))
         .route("/oauth/authorize/recovery-key", post(authorize_recovery_key))
         .route("/oauth/sign-up/email", get(signup_email_get).post(signup_email_post))
@@ -435,6 +436,7 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
         passkey_signup: None,
         controller: None,
         controller_epoch: String::new(),
+        member: None,
         recovery_key_offer: None,
     };
     store::put_request(app, &id, Some(&req)).await?;
@@ -963,7 +965,7 @@ pub(super) async fn device_accounts(app: &App, d: &Device) -> Vec<(String, Strin
         }
         // an owner elsewhere (xrpc::owner_signin): nothing here to re-check
         if let Some(h) = &a.remote_handle {
-            if app.config.controlled_accounts {
+            if super::owner_signin::enabled(app) {
                 out.push((a.did.clone(), h.clone()));
             }
             continue;
@@ -984,14 +986,24 @@ pub(super) async fn device_accounts(app: &App, d: &Device) -> Vec<(String, Strin
     out
 }
 
+/// A group's consent is its member's, for what their roles grant now: a
+/// role gained since asks again.
 async fn consent_required(app: &App, flow: &Flow, did: &str) -> Result<bool, OAuthError> {
     if flow.req.params.prompt.as_deref() == Some("consent") || !flow.client.is_confidential() {
         return Ok(true);
     }
-    let Some(a) = store::get_authorization(app, did, &flow.client.id).await? else {
+    let member = flow.req.member.as_deref();
+    let Some(a) = store::get_authorization(app, did, member, &flow.client.id).await? else {
         return Ok(true);
     };
-    Ok(!flow.req.params.scope.split(' ').all(|s| a.scopes.iter().any(|x| x == s)))
+    let scope = match member {
+        Some(m) => match super::group_acting::narrowed(app, did, m, &flow.req.params.scope).await {
+            Ok(Some(n)) => n.granted.join(" "),
+            _ => return Ok(true),
+        },
+        None => flow.req.params.scope.clone(),
+    };
+    Ok(!scope.split(' ').all(|s| a.scopes.iter().any(|x| x == s)))
 }
 
 fn login_page(app: &App, flow: &Flow, identifier: &str, error: Option<&str>, status: StatusCode) -> Response {
@@ -1009,15 +1021,20 @@ fn login_page(app: &App, flow: &Flow, identifier: &str, error: Option<&str>, sta
             passkey: pk.as_ref().map(|(c, r)| ui::PasskeyUi { challenge: c, rp_id: r, allow: "[]" }),
             providers: &provider_links(app, &format!("request_uri={}", ou::encode_uri_component(&flow.uri))),
             step_up: None,
-            owner_hint: app.config.controlled_accounts,
+            owner_hint: super::owner_signin::enabled(app),
+            owner_note: ui::owner_note(app.config.controlled_accounts, app.config.groups),
         },
         "",
     );
     let mut r = flow.page(app, body);
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&ui::csp_login(&app.config.brand, &flow.form_action(), app.config.controlled_accounts))
-            .unwrap(),
+        HeaderValue::from_str(&ui::csp_login(
+            &app.config.brand,
+            &flow.form_action(),
+            super::owner_signin::enabled(app),
+        ))
+        .unwrap(),
     );
     *r.status_mut() = status;
     r
@@ -1060,11 +1077,18 @@ async fn hint_did(app: &App, flow: &Flow) -> Option<String> {
 }
 
 /// The request continues as `did`, for `controller` when it is one of the
-/// signed-in controller's characters, else as the signed-in account itself.
+/// signed-in controller's characters, for `member` when it is a group the
+/// signed-in member acts for, else as the signed-in account itself.
 #[allow(clippy::result_large_err)]
-async fn set_acting(app: &App, flow: &mut Flow, controller: Option<String>) -> Result<(), Response> {
-    if flow.req.controller != controller {
+async fn set_acting(
+    app: &App,
+    flow: &mut Flow,
+    controller: Option<String>,
+    member: Option<String>,
+) -> Result<(), Response> {
+    if flow.req.controller != controller || flow.req.member != member {
         flow.req.controller = controller;
+        flow.req.member = member;
         if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
             return Err(server_error_page(app, "Authorization failed", &e.description));
         }
@@ -1079,36 +1103,58 @@ async fn set_acting(app: &App, flow: &mut Flow, controller: Option<String>) -> R
 /// before the account proved who it is, so a character looks like any
 /// account until then.
 async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
+    if wants_new_group(app, &flow) {
+        return create_group_page(app, &flow, did, "", "", None, StatusCode::OK).await;
+    }
+    let hint = hint_did(app, &flow).await;
+    // a hint naming a group `did` is a member of: straight to its consent
+    if let Some(g) = hint.as_deref().filter(|g| app.config.groups && *g != did) {
+        if super::group_acting::member_holds(app, g, did, "").await.unwrap_or(false) {
+            let g = g.to_string();
+            return match set_acting(app, &mut flow, None, Some(did.to_string())).await {
+                Ok(()) => consent_step(app, flow, &g).await,
+                Err(r) => r,
+            };
+        }
+        // the app asked for a group this account can't act for: never
+        // another account instead
+        if let Ok(a) = account_any(app, g).await {
+            if crate::groups::is_group(&a) {
+                return not_a_member(app, &a.handle);
+            }
+        }
+    }
     let chars = characters_of(app, did).await;
+    let groups = super::group_acting::groups_of(app, did).await;
     let remote = flow.device.accounts.iter().find(|a| a.did == did).and_then(|a| a.remote_handle.clone());
     if let Some(handle) = &remote {
-        if chars.is_empty() {
-            let msg = format!("@{handle} has no accounts on {}. Sign in with another account.", server_name(app));
+        if chars.is_empty() && groups.is_empty() {
+            let what = if app.config.groups { "accounts or groups" } else { "accounts" };
+            let msg = format!("@{handle} has no {what} on {}. Sign in with another account.", server_name(app));
             return login_page(app, &flow, "", Some(&msg), StatusCode::OK);
         }
     }
-    if chars.is_empty() {
-        return match set_acting(app, &mut flow, None).await {
+    if chars.is_empty() && groups.is_empty() {
+        return match set_acting(app, &mut flow, None, None).await {
             Ok(()) => consent_step(app, flow, did).await,
             Err(r) => r,
         };
     }
-    let hint = hint_did(app, &flow).await;
     if let Some(c) = hint.as_ref().filter(|h| chars.iter().any(|(d, _)| d == *h)) {
         let c = c.clone();
-        return match set_acting(app, &mut flow, Some(did.to_string())).await {
+        return match set_acting(app, &mut flow, Some(did.to_string()), None).await {
             Ok(()) => consent_step(app, flow, &c).await,
             Err(r) => r,
         };
     }
     if hint.as_deref() == Some(did) && remote.is_none() {
-        return match set_acting(app, &mut flow, None).await {
+        return match set_acting(app, &mut flow, None, None).await {
             Ok(()) => consent_step(app, flow, did).await,
             Err(r) => r,
         };
     }
     // the chooser posts which one; the request remembers who chose
-    if let Err(r) = set_acting(app, &mut flow, Some(did.to_string())).await {
+    if let Err(r) = set_acting(app, &mut flow, Some(did.to_string()), None).await {
         return r;
     }
     let owner = match &remote {
@@ -1121,7 +1167,7 @@ async fn signed_in_step(app: &App, mut flow: Flow, did: &str) -> Response {
     let csrf = flow.csrf(app);
     let name = server_name(app);
     let owner = owner.as_deref().map(|h| (did, h));
-    flow.page(app, ui::character_chooser(&app.config.brand, &flow.ctx(&csrf, &name), owner, &chars))
+    flow.page(app, ui::character_chooser(&app.config.brand, &flow.ctx(&csrf, &name), owner, &chars, &groups))
 }
 
 /// The character chooser's choice: the signed-in account itself, or one of
@@ -1138,7 +1184,14 @@ async fn authorize_act_as(State(app): AppState, headers: HeaderMap, body: AxByte
     };
     let remote = flow.device.accounts.iter().any(|a| a.did == owner && a.remote_handle.is_some());
     if did == owner && !remote {
-        return match set_acting(&app, &mut flow, None).await {
+        return match set_acting(&app, &mut flow, None, None).await {
+            Ok(()) => consent_step(&app, flow, &did).await,
+            Err(r) => r,
+        };
+    }
+    // a group the signed-in account is a member of
+    if did != owner && super::group_acting::member_holds(&app, &did, &owner, "").await.unwrap_or(false) {
+        return match set_acting(&app, &mut flow, None, Some(owner)).await {
             Ok(()) => consent_step(&app, flow, &did).await,
             Err(r) => r,
         };
@@ -1156,6 +1209,9 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
         Ok(a) => a,
         Err(_) => return login_page(app, &flow, "", Some("Account not found"), StatusCode::OK),
     };
+    if let Some(member) = flow.req.member.clone() {
+        return group_consent_step(app, flow, &acct, &member).await;
+    }
     let required = match consent_required(app, &flow, did).await {
         Ok(r) => r,
         Err(e) => return server_error_page(app, "Authorization failed", &e.description),
@@ -1193,14 +1249,172 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
         },
         None => None,
     };
-    let body = ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, owner.as_deref(), &rows);
+    let body =
+        ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, owner.as_deref(), None, &rows);
     flow.page(app, body)
+}
+
+fn not_a_member(app: &App, group_handle: &str) -> Response {
+    let msg = format!("You aren't a member of @{group_handle}, so you can't sign an app in to it.");
+    error_page(app, StatusCode::FORBIDDEN, "Not a member", &msg)
+}
+
+/// A group's consent screen (`--groups`): what of the request `member`'s
+/// roles grant now; the rest is shown as not granted, and the token gets
+/// only what they grant (narrowed again at the approval).
+async fn group_consent_step(app: &App, flow: Flow, group: &Account, member: &str) -> Response {
+    let n = match super::group_acting::narrowed(app, &group.did, member, &flow.req.params.scope).await {
+        Ok(Some(n)) => n,
+        Ok(None) => return not_a_member(app, &group.handle),
+        Err(e) => return server_error_page(app, "Authorization failed", &e.message),
+    };
+    match consent_required(app, &flow, &group.did).await {
+        Ok(true) => {}
+        Ok(false) => return approve_without_consent(app, flow, &group.did).await,
+        Err(e) => return server_error_page(app, "Authorization failed", &e.description),
+    }
+    let scope = n.granted.join(" ");
+    let rows = rollup::rows(&rollup::Request {
+        scope: &scope,
+        sets: &[],
+        client_id: &flow.client.id,
+        loopback: flow.client.loopback,
+        names: None,
+    });
+    let member_handle = match account_any(app, member).await {
+        Ok(a) => a.handle,
+        Err(_) => flow
+            .device
+            .accounts
+            .iter()
+            .find(|a| a.did == member)
+            .and_then(|a| a.remote_handle.clone())
+            .unwrap_or_else(|| member.to_string()),
+    };
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    let g = ui::GroupConsent { member_handle: &member_handle, withheld: &n.withheld };
+    let body =
+        ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), &group.did, &group.handle, None, Some(&g), &rows);
+    flow.page(app, body)
+}
+
+/// vivarium `asksForGroup`: a scope asking to act as a group (its meta or
+/// members space, or managing or moderating it).
+fn asks_for_group(scope: &str) -> bool {
+    scope.split(' ').any(|s| {
+        s.starts_with("include:org.atgrp.authManage")
+            || s.starts_with("include:org.atgrp.authModerate")
+            || ((s.starts_with("rpc:") || s.starts_with("rpc?"))
+                && ["org.atgrp.list", "org.atgrp.deny", "org.atgrp.mod.querySubj", "org.atgrp.mod.update"]
+                    .iter()
+                    .any(|m| s.contains(m)))
+            || ((s.starts_with("space:") || s.starts_with("space?"))
+                && (s.contains("org.atgrp.meta") || s.contains("org.atgrp.members"))
+                && !["authority=*", "authority=%2A", "authority=did"].iter().any(|a| s.contains(a)))
+    })
+}
+
+/// `prompt=create` with `--groups` for a request that asks to act as a
+/// group: the signed-in person makes one (vivarium `authorizeCreateGroup`).
+fn wants_new_group(app: &App, flow: &Flow) -> bool {
+    app.config.groups && flow.req.params.prompt.as_deref() == Some("create") && asks_for_group(&flow.req.params.scope)
+}
+
+async fn create_group_page(
+    app: &App,
+    flow: &Flow,
+    creator: &str,
+    handle: &str,
+    display_name: &str,
+    error: Option<&str>,
+    status: StatusCode,
+) -> Response {
+    let creator_handle = match account_any(app, creator).await {
+        Ok(a) => a.handle,
+        Err(_) => match flow.device.accounts.iter().find(|a| a.did == creator).and_then(|a| a.remote_handle.clone()) {
+            Some(h) => h,
+            None => return login_page(app, flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED),
+        },
+    };
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    let body = ui::create_group(
+        &app.config.brand,
+        &flow.ctx(&csrf, &name),
+        (creator, &creator_handle),
+        app.handle_domains.primary(),
+        handle,
+        display_name,
+        error,
+    );
+    let mut r = flow.page(app, body);
+    *r.status_mut() = status;
+    r
+}
+
+/// The create-group page's post: the group is made with the signed-in
+/// `creator` as its founder (first admin), who then approves the app for it.
+async fn authorize_create_group(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
+    let (mut flow, f) = match form_flow(&app, &headers, &body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    if f.get("action").map(String::as_str) == Some("deny") {
+        let _ = store::put_request(&app, &flow.id, None).await;
+        return redirect_error(&app, &flow.req.params, "access_denied", "Access denied");
+    }
+    if !app.config.groups {
+        return error_page(&app, StatusCode::NOT_FOUND, "Not found", "Groups are off on this server");
+    }
+    let creator = f.get("creator").cloned().unwrap_or_default();
+    if !device_accounts(&app, &flow.device).await.iter().any(|(d, _)| *d == creator) {
+        return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+    }
+    if crate::ratelimit::check_ip(&[&crate::ratelimit::CREATE_ACCOUNT], 1).is_err() {
+        return error_page(&app, StatusCode::TOO_MANY_REQUESTS, "Too many requests", "Please try again later.");
+    }
+    let field = |k: &str| f.get(k).map(|v| v.trim().to_string()).unwrap_or_default();
+    let (typed, display_name) = (field("handle").trim_start_matches('@').to_ascii_lowercase(), field("display_name"));
+    let handle = app.handle_domains.qualify(&typed);
+    let made = super::groups::create_group(
+        &app,
+        super::groups::NewGroup {
+            handle,
+            founder: creator.clone(),
+            display_name: Some(display_name.clone()).filter(|d| !d.is_empty()),
+            description: None,
+            join_policy: None,
+            public_read: None,
+        },
+    )
+    .await;
+    let group = match made {
+        Ok((did, _)) => did,
+        Err(e) => {
+            return create_group_page(
+                &app,
+                &flow,
+                &creator,
+                &typed,
+                &display_name,
+                Some(&e.message),
+                StatusCode::BAD_REQUEST,
+            )
+            .await
+        }
+    };
+    super::group_acting::follow_now(&app, &group).await;
+    match set_acting(&app, &mut flow, None, Some(creator)).await {
+        Ok(()) => consent_step(&app, flow, &group).await,
+        Err(r) => r,
+    }
 }
 
 /// A login the account already approved for this client: with `--spaces`,
 /// its bare writing grants take the collections their types declare now.
 async fn approve_without_consent(app: &App, mut flow: Flow, did: &str) -> Response {
-    if app.config.spaces {
+    if app.config.spaces && flow.req.member.is_none() {
         let sets = lexicon::permission_sets_for_scope(app, &flow.req.params.scope).await;
         let names = space_names(app, &flow.req.params.scope, &lexicon::resolved(&sets), false).await;
         flow.req.space_collections = (!names.decls.is_empty()).then(|| space_collections(&names));
@@ -1262,12 +1476,24 @@ async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
         let _ = store::put_request(app, &flow.id, None).await;
         return redirect_error(app, &flow.req.params, "access_denied", &format!("Account unavailable: {}", e.message));
     }
-    // a character's code: its controller signed in on this device
+    // a character's code: its controller signed in on this device; a
+    // group's: its member, as far as their roles allow now
     let controller = flow.req.controller.clone();
-    let signed_in = controller.as_deref().unwrap_or(did);
+    let member = flow.req.member.clone();
+    let signed_in = controller.as_deref().or(member.as_deref()).unwrap_or(did);
     if let Some(c) = &controller {
         if !super::controlled::still_controls(app, did, c).await.unwrap_or(false) {
             return login_page(app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+        }
+    }
+    if let Some(m) = &member {
+        match super::group_acting::narrowed(app, did, m, &flow.req.params.scope).await {
+            Ok(Some(n)) => flow.req.params.scope = n.granted.join(" "),
+            Ok(None) => {
+                let handle = account_any(app, did).await.map(|a| a.handle).unwrap_or_else(|_| did.to_string());
+                return not_a_member(app, &handle);
+            }
+            Err(e) => return server_error_page(app, "Authorization failed", &e.message),
         }
     }
     // the code's session is created only while this login's credential
@@ -1277,9 +1503,10 @@ async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
     else {
         return login_page(app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
     };
-    let epoch = match &controller {
-        // the controller's epoch is checked at the exchange and every
-        // refresh; the session row is guarded by the character's own
+    let epoch = match controller.as_ref().or(member.as_ref()) {
+        // the controller's (member's) epoch is checked at the exchange and
+        // every refresh; the session row is guarded by the character's
+        // (group's) own
         Some(_) => match crate::xrpc::auth_epoch(app, did).await {
             Ok(own) => {
                 flow.req.controller_epoch = epoch;
@@ -1303,7 +1530,7 @@ async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
     }
     // remember consent, union with earlier grants
     let mut scopes: Vec<String> = flow.req.params.scope.split(' ').map(String::from).collect();
-    if let Ok(Some(prev)) = store::get_authorization(app, did, &flow.client.id).await {
+    if let Ok(Some(prev)) = store::get_authorization(app, did, member.as_deref(), &flow.client.id).await {
         for s in prev.scopes {
             if !scopes.contains(&s) {
                 scopes.push(s);
@@ -1313,6 +1540,7 @@ async fn issue_code(app: &App, mut flow: Flow, did: &str) -> Response {
     let _ = store::put_authorization(
         app,
         did,
+        member.as_deref(),
         &store::Authorization { client_id: flow.client.id.clone(), scopes, updated_at: now_secs() },
     )
     .await;
@@ -1363,10 +1591,32 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         }
         _ => None,
     };
+    // `--groups`: a hint naming a group a signed-in account is a member of:
+    // (group, member); a hint naming any group: its sign-in is a member's
+    let mut hinted_group = None;
+    let mut hint_is_group = false;
+    if app.config.groups && hinted.is_none() && hinted_character.is_none() && !hint.is_empty() {
+        let hd = match hint.starts_with("did:") {
+            true => Some(hint.clone()),
+            false => resolve_identifier(&app, &hint).await,
+        };
+        if let Some(hd) = hd {
+            hint_is_group = account_any(&app, &hd).await.is_ok_and(|a| crate::groups::is_group(&a));
+            if hint_is_group {
+                for (member, _) in &accounts {
+                    if super::group_acting::member_holds(&app, &hd, member, "").await.unwrap_or(false) {
+                        hinted_group = Some((hd.clone(), member.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let sign_in_hint = if hint_is_group { "" } else { hint.as_str() };
     // the sign-in <-> sign-up links between the two pages
     match q.get("screen").map(String::as_str) {
         Some("sign-up") => return signup_page(&app, &flow, &new_signup(&app).await, None, StatusCode::OK),
-        Some("sign-in") => return login_page(&app, &flow, &hint, None, StatusCode::OK),
+        Some("sign-in") => return login_page(&app, &flow, sign_in_hint, None, StatusCode::OK),
         _ => {}
     }
     // provider={id}: the client already knows the user signs in with that
@@ -1397,6 +1647,16 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
                 Err(e) => redirect_error(&app, &params, "server_error", &e.description),
             }
         }
+        Some("none") if hinted_group.is_some() => {
+            let (g, member) = hinted_group.unwrap();
+            flow.req.controller = None;
+            flow.req.member = Some(member);
+            match consent_required(&app, &flow, &g).await {
+                Ok(false) => approve_without_consent(&app, flow, &g).await,
+                Ok(true) => redirect_error(&app, &params, "consent_required", "Consent is required"),
+                Err(e) => redirect_error(&app, &params, "server_error", &e.description),
+            }
+        }
         Some("none") => {
             let accounts: Vec<(String, String)> = accounts
                 .iter()
@@ -1415,6 +1675,7 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
                 }
             };
             flow.req.controller = None;
+            flow.req.member = None;
             match consent_required(&app, &flow, &chosen.0).await {
                 Ok(false) => approve_without_consent(&app, flow, &chosen.0).await,
                 Ok(true) => redirect_error(&app, &params, "consent_required", "Consent is required"),
@@ -1423,7 +1684,15 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
         }
         Some("login") => match no_account_for_hint(&app, &hint, hinted.is_some()).await {
             Some(who) => confirm_no_account_page(&app, &flow, &who),
-            None => login_page(&app, &flow, &hint, None, StatusCode::OK),
+            None => login_page(&app, &flow, sign_in_hint, None, StatusCode::OK),
+        },
+        // prompt=create asking to act as a group: the signed-in person makes
+        // one (after choosing, or signing in, if need be)
+        Some("create") if wants_new_group(&app, &flow) => match (&hinted, accounts.len()) {
+            (Some((did, _)), _) => signed_in_step(&app, flow, &did.clone()).await,
+            (None, 1) => signed_in_step(&app, flow, &accounts[0].0).await,
+            (None, 0) => login_page(&app, &flow, sign_in_hint, None, StatusCode::OK),
+            (None, _) => chooser_page(&app, &flow, &accounts),
         },
         // prompt=create: the sign-up page (which links to sign-in)
         Some("create") => signup_page(&app, &flow, &new_signup(&app).await, None, StatusCode::OK),
@@ -1432,14 +1701,22 @@ async fn authorize(State(app): AppState, headers: HeaderMap, Query(q): Query<Has
             if let Some((did, _)) = hinted {
                 signed_in_step(&app, flow, &did).await
             } else if let Some((c, owner)) = hinted_character {
-                match set_acting(&app, &mut flow, Some(owner)).await {
+                match set_acting(&app, &mut flow, Some(owner), None).await {
                     Ok(()) => consent_step(&app, flow, &c).await,
                     Err(r) => r,
                 }
+            } else if let Some((g, member)) = hinted_group {
+                match set_acting(&app, &mut flow, None, Some(member)).await {
+                    Ok(()) => consent_step(&app, flow, &g).await,
+                    Err(r) => r,
+                }
+            } else if hint_is_group && !accounts.is_empty() {
+                // signed in, but not as a member: sign in as one
+                login_page(&app, &flow, "", None, StatusCode::OK)
             } else if let Some(who) = no_account_for_hint(&app, &hint, false).await {
                 confirm_no_account_page(&app, &flow, &who)
             } else if !hint.is_empty() || accounts.is_empty() {
-                login_page(&app, &flow, &hint, None, StatusCode::OK)
+                login_page(&app, &flow, sign_in_hint, None, StatusCode::OK)
             } else {
                 chooser_page(&app, &flow, &accounts)
             }
@@ -2003,6 +2280,7 @@ fn code_page(app: &App, flow: &Flow, p: &Pending, error: Option<LoginError>) -> 
             providers: &[],
             step_up: None,
             owner_hint: false,
+            owner_note: "",
         },
         "",
     );
@@ -2038,7 +2316,7 @@ async fn authorize_sign_in(
     }
     // an owner on another server: it signs in there (any password typed
     // here is dropped unread)
-    if app.config.controlled_accounts && !f.contains_key("step") {
+    if super::owner_signin::enabled(&app) && !f.contains_key("step") {
         let ident = f.get("identifier").map(|s| s.trim().trim_start_matches('@').to_lowercase()).unwrap_or_default();
         let here = match resolve_identifier(&app, &ident).await {
             Some(d) => super::server::account_if_exists(&app, &d).await.ok().flatten().is_some(),
@@ -2159,8 +2437,10 @@ fn signup_provider_links(app: &App, flow: &Flow) -> Vec<ui::ProviderLink> {
 }
 
 fn set_signup_csp(app: &App, r: &mut Response, form_action: &[String]) {
-    r.headers_mut()
-        .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&ui::csp_signup(&app.config.brand, form_action)).unwrap());
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&ui::csp_signup(&app.config.brand, form_action)).unwrap(),
+    );
 }
 
 /// How long a passkey sign-up's request lives once its DID is minted: the
@@ -3123,10 +3403,17 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
     }
     let did = f.get("did").cloned().unwrap_or_default();
     let accounts = device_accounts(&app, &flow.device).await;
-    let allowed = match &flow.req.controller {
+    let allowed = match (&flow.req.controller, &flow.req.member) {
         // one of the signed-in controller's characters
-        Some(c) => accounts.iter().any(|(d, _)| d == c) && characters_of(&app, c).await.iter().any(|(d, _)| *d == did),
-        None => {
+        (Some(c), _) => {
+            accounts.iter().any(|(d, _)| d == c) && characters_of(&app, c).await.iter().any(|(d, _)| *d == did)
+        }
+        // a group the signed-in member acts for
+        (None, Some(m)) => {
+            accounts.iter().any(|(d, _)| d == m)
+                && super::group_acting::member_holds(&app, &did, m, "").await.unwrap_or(false)
+        }
+        (None, None) => {
             accounts.iter().any(|(d, _)| *d == did)
                 && !flow.device.accounts.iter().any(|a| a.did == did && a.remote_handle.is_some())
         }
@@ -3135,6 +3422,14 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
         return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
     }
     let mut flow = flow;
+    // a group's: what the member's roles grant now, of which the ticked rows
+    if let Some(m) = flow.req.member.clone() {
+        match super::group_acting::narrowed(&app, &did, &m, &flow.req.params.scope).await {
+            Ok(Some(n)) => flow.req.params.scope = n.granted.join(" "),
+            Ok(None) => return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED),
+            Err(e) => return server_error_page(&app, "Authorization failed", &e.message),
+        }
+    }
     let granted = match consent_rows(&body) {
         Some(ticked) => rollup::granted_scope(&flow.req.params.scope, &ticked),
         None => Some(flow.req.params.scope.clone()),
@@ -3264,11 +3559,17 @@ async fn code_grant(
         return Err(OAuthError::invalid_dpop_proof("DPoP proof does not match the expected JKT"));
     }
     ensure_active_any(app, &did).await.map_err(|e| OAuthError::invalid_grant(&e.message))?;
-    // a character's code: the passkey and login were its controller's
-    let signed_in = req.controller.clone().unwrap_or_else(|| did.clone());
+    // a character's code: the passkey and login were its controller's; a
+    // group's: its member's
+    let signed_in = req.controller.clone().or(req.member.clone()).unwrap_or_else(|| did.clone());
     if let Some(c) = &req.controller {
         if !controller_holds(app, &did, c, &req.controller_epoch).await? {
             return Err(fail("The account that approved this code no longer controls it"));
+        }
+    }
+    if let Some(m) = &req.member {
+        if !super::group_acting::member_holds(app, &did, m, &req.controller_epoch).await? {
+            return Err(fail("The account that approved this code is no longer a member of the group"));
         }
     }
     if !super::passkeys::credentials_live(app, &signed_in, req.auth_cred.as_deref()).await? {
@@ -3300,6 +3601,7 @@ async fn code_grant(
         ip,
         controller: req.controller.clone(),
         controller_epoch: req.controller_epoch.clone(),
+        member: req.member.clone(),
     };
     req.consumed = Some((did.clone(), s.id.clone()));
     store::put_request(app, &rid, Some(&req)).await?;
@@ -3372,6 +3674,10 @@ async fn issue_tokens(
         "scope": s.token_scope,
         "sub": s.did,
     });
+    // a group's session: who acts for it (vivarium)
+    if let Some(m) = &s.member {
+        out["member"] = J::String(m.clone());
+    }
     if client.grant_types.iter().any(|g| g == "refresh_token") {
         out["refresh_token"] = J::String(store::refresh_token(&keys(app).refresh, s));
     }
@@ -3429,6 +3735,13 @@ async fn refresh_grant(
     ensure_active_any(app, &s.did).await.map_err(|e| OAuthError::invalid_grant(&e.message))?;
     if let Some(c) = s.controller.clone() {
         if !controller_holds(app, &s.did, &c, &s.controller_epoch).await? {
+            store::delete_session(app, &s.did, &s.id).await?;
+            return Err(OAuthError::invalid_grant("The session was revoked"));
+        }
+    }
+    // a group's: its member still one, the group still active
+    if let Some(m) = s.member.clone() {
+        if !super::group_acting::member_holds(app, &s.did, &m, &s.controller_epoch).await? {
             store::delete_session(app, &s.did, &s.id).await?;
             return Err(OAuthError::invalid_grant("The session was revoked"));
         }
@@ -3623,18 +3936,32 @@ pub async fn verify_dpop(app: &App, token: &str, parts: &Parts) -> XResult<Crede
     // checked too, in case its session revocation was missed
     let (s, acct) = tokio::join!(store::get_session(app, did, sid), account_any(app, did));
     let s = s.map_err(|e| XrpcError::internal(e.description))?;
-    if acct.is_ok_and(|a| super::server::is_takendown_account(&a)) {
+    if acct.as_ref().is_ok_and(super::server::is_takendown_account) {
         return Err(super::takedown_error());
     }
-    match s {
-        Some(s) if s.token_id == jti && s.client_id == client_id => {}
+    let is_group = acct.as_ref().is_ok_and(crate::groups::is_group);
+    let member = match s {
+        Some(s) if s.token_id == jti && s.client_id == client_id => s.member,
         _ => return Err(dpop_fail("invalid_token", "Token has been revoked")),
-    }
+    };
     let scopes = ScopeSet::new(jwt.claim_str("scope").unwrap_or(""));
     if !scopes.has("atproto") {
         return Err(dpop_fail("invalid_token", "OAuth token does not have \"atproto\" scope"));
     }
-    Ok(Credentials::OAuth { did: did.to_string(), client_id: client_id.to_string(), scopes })
+    // a group's session acts for its member, as far as their roles allow
+    // now; one without a member (or groups off) is no session at all
+    let group = match (is_group, member) {
+        (true, Some(m)) if app.config.groups => Some(Arc::new(super::group_acting::actor(app, did, &m).await?)),
+        (false, None) => None,
+        _ => {
+            return Err(XrpcError {
+                status: StatusCode::UNAUTHORIZED,
+                error: "InvalidToken".into(),
+                message: "A group session acts for a member".into(),
+            })
+        }
+    };
+    Ok(Credentials::OAuth { did: did.to_string(), client_id: client_id.to_string(), scopes, group })
 }
 
 pub(super) fn redirect_to(path: &str) -> Response {
@@ -3719,6 +4046,7 @@ async fn account_page(State(app): AppState, headers: HeaderMap, Query(q): Query<
                 providers: &if pending.is_none() { provider_links(&app, &start) } else { Vec::new() },
                 step_up: step_up.then_some(ui::StepUp { handle, hint: hint.as_ref().map(|h| h.did.as_str()) }),
                 owner_hint: false,
+                owner_note: "",
             },
             &csrf,
         );

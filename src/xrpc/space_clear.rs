@@ -47,6 +47,9 @@ fn del(key: Bytes) -> Mutation {
 async fn clear(app: &App, creds: &Credentials, inp: ClearIn) -> XResult<()> {
     let sp = spaces(app)?;
     let space = Space::parse(&inp.space)?;
+    if creds.group().is_some() {
+        return Err(crate::groups::not_as_group("clearRecords"));
+    }
     crate::ratelimit::check_space_write(creds.did(), crate::ratelimit::DELETE_POINTS)?;
     let did = writer(creds, &inp.repo)?;
     let keep = |collection: &str| space.authority == did && crate::space::publish::is_published(collection);

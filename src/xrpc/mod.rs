@@ -22,6 +22,7 @@ pub mod extract;
 mod feature_level;
 pub mod federated;
 pub mod firehose_subs;
+pub mod group_acting;
 mod groups;
 mod handle_domains;
 mod identity;

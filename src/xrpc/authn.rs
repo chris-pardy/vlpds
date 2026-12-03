@@ -26,6 +26,9 @@ pub enum Credentials {
         did: String,
         client_id: String,
         scopes: super::oauth::ScopeSet,
+        /// `--groups`: a group's session, for this member as far as their
+        /// roles allow now.
+        group: Option<Arc<crate::groups::GroupActor>>,
     },
     /// The admin token, or (`operator`) a login the admin listener's proxy
     /// named ([`crate::admin_proxy`]), which the audit log records.
@@ -137,9 +140,56 @@ impl Credentials {
         self.app_pass_scopes().is_none_or(f)
     }
 
+    /// A group's session: who acts, and what their roles hold.
+    pub fn group(&self) -> Option<&crate::groups::GroupActor> {
+        match self {
+            Credentials::OAuth { group: Some(g), .. } => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Whether a group session's roles allow `want` (anything else: yes).
+    /// Vivarium `allows`. A group session never manages the account or its
+    /// identity here (lifecycle and handles are the operator's for now).
+    fn roles_allow(&self, want: impl FnOnce() -> crate::groups::perms::Atom) -> bool {
+        use crate::groups::perms::{allows, Atom};
+        match self.group() {
+            None => true,
+            Some(g) => match want() {
+                Atom::Account { .. } | Atom::Identity { .. } => false,
+                want => allows(&g.held.atoms, &want),
+            },
+        }
+    }
+
+    /// The roles' refusal, once the scope allowed it.
+    fn require_roles(&self, want: impl FnOnce() -> crate::groups::perms::Atom) -> XResult<()> {
+        match self.roles_allow(want) {
+            true => Ok(()),
+            false => Err(crate::groups::roles_refused()),
+        }
+    }
+
+    /// Refuses a group's session: what only the account itself may do, or
+    /// what would carry the group's name elsewhere (service auth, proxying).
+    pub fn refuse_group(&self) -> XResult<()> {
+        match self.group() {
+            Some(_) => Err(XrpcError {
+                status: StatusCode::FORBIDDEN,
+                error: "Forbidden".into(),
+                message: "A group's session can't do this".into(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    fn scope_repo(&self, collection: &str, action: &str) -> bool {
+        self.base_repo(collection, action) && self.scoped(|s| s.allows_repo(collection, action))
+    }
+
     /// action: "create" | "update" | "delete"
     pub fn allows_repo(&self, collection: &str, action: &str) -> bool {
-        self.base_repo(collection, action) && self.scoped(|s| s.allows_repo(collection, action))
+        self.scope_repo(collection, action) && self.roles_allow(|| crate::groups::perms::Atom::repo(collection, action))
     }
 
     fn base_repo(&self, collection: &str, action: &str) -> bool {
@@ -153,8 +203,12 @@ impl Credentials {
         }
     }
 
-    pub fn allows_rpc(&self, lxm: &str, aud: &str) -> bool {
+    fn scope_rpc(&self, lxm: &str, aud: &str) -> bool {
         self.base_rpc(lxm, aud) && self.scoped(|s| s.allows_rpc(lxm, aud))
+    }
+
+    pub fn allows_rpc(&self, lxm: &str, aud: &str) -> bool {
+        self.scope_rpc(lxm, aud) && self.roles_allow(|| crate::groups::perms::Atom::rpc(lxm, aud))
     }
 
     fn base_rpc(&self, lxm: &str, aud: &str) -> bool {
@@ -170,8 +224,12 @@ impl Credentials {
         }
     }
 
-    pub fn allows_blob(&self, mime: &str) -> bool {
+    fn scope_blob(&self, mime: &str) -> bool {
         self.base_blob(mime) && self.scoped(|s| s.allows_blob(mime))
+    }
+
+    pub fn allows_blob(&self, mime: &str) -> bool {
+        self.scope_blob(mime) && self.roles_allow(|| crate::groups::perms::Atom::blob(mime))
     }
 
     fn base_blob(&self, mime: &str) -> bool {
@@ -185,8 +243,12 @@ impl Credentials {
     }
 
     /// action: "read" | "manage"
-    pub fn allows_account(&self, attr: &str, action: &str) -> bool {
+    fn scope_account(&self, attr: &str, action: &str) -> bool {
         self.base_account(attr, action) && self.scoped(|s| s.allows_account(attr, action))
+    }
+
+    pub fn allows_account(&self, attr: &str, action: &str) -> bool {
+        self.scope_account(attr, action) && self.roles_allow(|| crate::groups::perms::Atom::account(attr))
     }
 
     fn base_account(&self, attr: &str, action: &str) -> bool {
@@ -202,6 +264,10 @@ impl Credentials {
     }
 
     pub fn allows_identity(&self, attr: &str) -> bool {
+        self.scope_identity(attr) && self.roles_allow(|| crate::groups::perms::Atom::identity(attr))
+    }
+
+    fn scope_identity(&self, attr: &str) -> bool {
         match self {
             Credentials::OAuth { scopes, .. } => scopes.allows_identity(attr),
             Credentials::AppPassword { .. }
@@ -217,6 +283,10 @@ impl Credentials {
     /// and every other credential get none (a vlpds divergence: the
     /// reference lets legacy auth read and write space records).
     pub fn allows_space(&self, t: &SpaceTarget, access: SpaceAccess) -> bool {
+        self.scope_space(t, access) && self.roles_allow(|| crate::groups::perms::Atom::space(t, access))
+    }
+
+    fn scope_space(&self, t: &SpaceTarget, access: SpaceAccess) -> bool {
         match self {
             Credentials::OAuth { scopes, .. } => scopes.allows_space(t, access),
             _ => false,
@@ -228,6 +298,8 @@ impl Credentials {
     /// grant that writes every collection of some space, so no other grant
     /// gets its body read.
     pub fn need_any_space_import(&self) -> XResult<()> {
+        // a group's spaces change only through its checked writes
+        self.refuse_group()?;
         match self {
             Credentials::OAuth { scopes, .. } if scopes.imports_in_some_space() => Ok(()),
             Credentials::OAuth { .. } => Err(scope_refused("oauth", "space:*?authority=*&collection=*")),
@@ -237,6 +309,7 @@ impl Credentials {
 
     /// Likewise for importSpaceMeta: a grant that creates some space.
     pub fn need_any_space_create(&self) -> XResult<()> {
+        self.refuse_group()?;
         match self {
             Credentials::OAuth { scopes, .. } if scopes.manages_in_some_space("create") => Ok(()),
             Credentials::OAuth { .. } => {
@@ -248,7 +321,7 @@ impl Credentials {
 
     pub fn need_space(&self, t: &SpaceTarget, access: SpaceAccess) -> XResult<()> {
         match self {
-            _ if self.allows_space(t, access) => Ok(()),
+            _ if self.scope_space(t, access) => self.require_roles(|| crate::groups::perms::Atom::space(t, access)),
             Credentials::OAuth { .. } => {
                 Err(scope_refused("oauth", &crate::oauth::scopes::SpacePermission::needed_for(t, access)))
             }
@@ -280,9 +353,10 @@ impl Credentials {
     }
 
     pub fn need_repo(&self, collection: &str, action: &str) -> XResult<()> {
-        self.require_scope(self.base_repo(collection, action), self.allows_repo(collection, action), || {
+        self.require_scope(self.base_repo(collection, action), self.scope_repo(collection, action), || {
             format!("repo:{collection}?action={action}")
-        })
+        })?;
+        self.require_roles(|| crate::groups::perms::Atom::repo(collection, action))
     }
 
     pub fn need_rpc(&self, lxm: &str, aud: &str) -> XResult<()> {
@@ -291,22 +365,26 @@ impl Credentials {
         if matches!(self, Credentials::AppPassword { .. }) && !base {
             return Err(XrpcError::bad("InvalidToken", "Bad token method"));
         }
-        self.require_scope(base, self.allows_rpc(lxm, aud), || format!("rpc:{lxm}?aud={}", aud.replace('#', "%23")))
+        self.require_scope(base, self.scope_rpc(lxm, aud), || format!("rpc:{lxm}?aud={}", aud.replace('#', "%23")))?;
+        self.require_roles(|| crate::groups::perms::Atom::rpc(lxm, aud))
     }
 
     pub fn need_blob(&self, mime: &str) -> XResult<()> {
-        self.require_scope(self.base_blob(mime), self.allows_blob(mime), || format!("blob:{mime}"))
+        self.require_scope(self.base_blob(mime), self.scope_blob(mime), || format!("blob:{mime}"))?;
+        self.require_roles(|| crate::groups::perms::Atom::blob(mime))
     }
 
     pub fn need_account(&self, attr: &str, action: &str) -> XResult<()> {
-        self.require_scope(self.base_account(attr, action), self.allows_account(attr, action), || {
+        self.require_scope(self.base_account(attr, action), self.scope_account(attr, action), || {
             account_scope(attr, action)
-        })
+        })?;
+        self.require_roles(|| crate::groups::perms::Atom::account(attr))
     }
 
     pub fn need_identity(&self, attr: &str) -> XResult<()> {
-        let ok = self.allows_identity(attr);
-        self.require_scope(ok, ok, || format!("identity:{attr}"))
+        let ok = self.scope_identity(attr);
+        self.require_scope(ok, ok, || format!("identity:{attr}"))?;
+        self.require_roles(|| crate::groups::perms::Atom::identity(attr))
     }
 
     fn require(&self, ok: bool) -> XResult<()> {

@@ -681,6 +681,7 @@ pub async fn build(cfg: Config) -> anyhow::Result<Arc<xrpc::App>> {
     } else {
         crate::kem_backfill::reset(&app);
     }
+    xrpc::group_acting::spawn_startup_follow(&app);
     Ok(app)
 }
 

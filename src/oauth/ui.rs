@@ -264,8 +264,21 @@ pub struct LoginForm<'a> {
     pub step_up: Option<StepUp<'a>>,
     /// `--controlled-accounts`: say that a character signs in through its
     /// owner. Shown on every sign-in, whatever the identifier, so it says
-    /// nothing about any account.
+    /// nothing about any account. With `--groups` too, or alone (`groups`),
+    /// a group signs in through one of its members.
     pub owner_hint: bool,
+    /// What the hint says ([`owner_note`]).
+    pub owner_note: &'a str,
+}
+
+/// The sign-in page's note for who signs in through whom (`characters`:
+/// `--controlled-accounts`, `groups`: `--groups`).
+pub fn owner_note(characters: bool, groups: bool) -> &'static str {
+    match (characters, groups) {
+        (true, true) => "Signing in to a group, a character or a pen name? Sign in with your own account.",
+        (false, true) => "Signing in to a group? Sign in with your own account.",
+        _ => "Signing in to a character or pen name? Sign in with your own account.",
+    }
 }
 
 /// `/oauth/account` asking for the sign-in that adding or removing a
@@ -532,7 +545,7 @@ This browser hasn't signed in here yet, or it was more than 10 minutes ago.</p>"
         )),
     }
     if f.second.is_none() && f.owner_hint {
-        b.push_str("<p class=\"hint\">Signing in to a character or pen name? Sign in with your own account.</p>");
+        b.push_str(&format!("<p class=\"hint\">{}</p>", e(f.owner_note)));
     }
     b.push_str("<div class=\"row\">");
     // Enter submits with the form's first submit button: Sign in, not Cancel
@@ -1091,12 +1104,14 @@ pub fn chooser(br: &Brand, ctx: &Ctx, accounts: &[(String, String)]) -> String {
 /// gets: the owner itself or one of its characters. Shown only to the
 /// signed-in owner, so it gives nothing away.
 /// `owner` None: an owner on another server, which goes on only as one of
-/// its characters.
+/// its characters or groups. `groups` (`--groups`): the groups it is a
+/// member of, which it may sign the app in to as far as its roles allow.
 pub fn character_chooser(
     br: &Brand,
     ctx: &Ctx,
     owner: Option<(&str, &str)>,
     characters: &[(String, String)],
+    groups: &[(String, String)],
 ) -> String {
     let mut b = format!("<h1>Continue as</h1><p class=\"muted\">to</p>{}", client_block(ctx));
     let row = |did: &str, handle: &str, note: &str| {
@@ -1114,6 +1129,9 @@ pub fn character_chooser(
     }
     for (did, handle) in characters {
         b.push_str(&row(did, handle, "Your character"));
+    }
+    for (did, handle) in groups {
+        b.push_str(&row(did, handle, "A group you're a member of"));
     }
     b.push_str(&format!(
         "<div class=\"row\"><form method=\"post\" action=\"/oauth/authorize/consent\">{}<button type=\"submit\" name=\"action\" value=\"deny\">Cancel</button></form></div>",
@@ -1205,14 +1223,42 @@ fn row_html(i: usize, r: &Row) -> String {
 /// by row, are at the bottom.
 /// `owner`: the signed-in account's handle when `handle` is one of its
 /// characters (`--controlled-accounts`), which the app gets access to.
-pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, owner: Option<&str>, rows: &[Row]) -> String {
-    let who = match owner {
-        Some(o) => format!(
+/// `group`: `handle` is a group the signed-in member acts for (`--groups`);
+/// `rows` are what their roles grant of the request.
+pub fn consent(
+    br: &Brand,
+    ctx: &Ctx,
+    did: &str,
+    handle: &str,
+    owner: Option<&str>,
+    group: Option<&GroupConsent>,
+    rows: &[Row],
+) -> String {
+    let who = match (owner, group) {
+        (_, Some(g)) => format!(
+            "<p class=\"muted\">Signed in as <b>@{}</b>, acting for the group <b>@{}</b></p>",
+            e(g.member_handle),
+            e(handle)
+        ),
+        (Some(o), None) => format!(
             "<p class=\"muted\">Signed in as <b>@{}</b>, continuing as your character <b>@{}</b></p>",
             e(o),
             e(handle)
         ),
-        None => format!("<p class=\"muted\">Signed in as <b>@{}</b></p>", e(handle)),
+        (None, None) => format!("<p class=\"muted\">Signed in as <b>@{}</b></p>", e(handle)),
+    };
+    let withheld = match group.filter(|g| !g.withheld.is_empty()) {
+        Some(g) => {
+            let mut w = String::from(
+                "<p class=\"lead\">Not granted: your roles in the group don't hold all of</p><ul class=\"raw\">",
+            );
+            for s in g.withheld {
+                w.push_str(&format!("<li class=\"ig\">{}</li>", e(s)));
+            }
+            w.push_str("</ul>");
+            w
+        }
+        None => String::new(),
     };
     let mut b = format!(
         "<h1>Authorize access</h1>{}{}\
@@ -1227,7 +1273,9 @@ pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, owner: Option<&st
         b.push_str(&row_html(i, r));
     }
     let n: usize = rows.iter().map(|r| r.scopes.len()).sum();
-    b.push_str(&format!("</ul><details class=\"raw\"><summary>Requested scopes ({n})</summary><ul class=\"raw\">"));
+    b.push_str("</ul>");
+    b.push_str(&withheld);
+    b.push_str(&format!("<details class=\"raw\"><summary>Requested scopes ({n})</summary><ul class=\"raw\">"));
     for (label, scopes, notes) in rollup::raw_groups(rows) {
         b.push_str(&format!("<li class=\"gh\">{}</li>", e(&label)));
         for s in scopes {
@@ -1242,6 +1290,55 @@ pub fn consent(br: &Brand, ctx: &Ctx, did: &str, handle: &str, owner: Option<&st
 <div class=\"row\"><button type=\"submit\" name=\"action\" value=\"deny\">Deny</button><button type=\"submit\" class=\"primary\" name=\"action\" value=\"allow\" autofocus>Allow</button></div></form>",
     );
     page(br, "Authorize access", &b)
+}
+
+/// A group's consent screen: who approves, and what of the request their
+/// roles don't hold (shown as not granted).
+pub struct GroupConsent<'a> {
+    pub member_handle: &'a str,
+    pub withheld: &'a [String],
+}
+
+/// `prompt=create` with `--groups`, for a request that asks to act as a
+/// group: `creator` (did, handle), signed in here, makes a group and is its
+/// first admin. The group's handle is a name under `domain` or a full handle.
+pub fn create_group(
+    br: &Brand,
+    ctx: &Ctx,
+    creator: (&str, &str),
+    domain: &str,
+    handle: &str,
+    display_name: &str,
+    error: Option<&str>,
+) -> String {
+    let mut b = format!(
+        "<h1>Create a group</h1><p class=\"muted\">for</p>{}\
+<p class=\"muted\">Signed in as <b>@{}</b>. You become the group's first admin.</p>",
+        client_block(ctx),
+        e(creator.1)
+    );
+    if let Some(m) = error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(m)));
+    }
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"/oauth/authorize/create-group\">{}<input type=\"hidden\" name=\"creator\" value=\"{}\">\
+<label for=\"handle\">Group handle</label>\
+<input type=\"text\" id=\"handle\" name=\"handle\" value=\"{}\" placeholder=\"garden.{}\" autocapitalize=\"none\" spellcheck=\"false\" required autofocus>\
+<label for=\"display_name\">Display name</label>\
+<input type=\"text\" id=\"display_name\" name=\"display_name\" value=\"{}\">\
+<div class=\"row\"><button type=\"submit\" class=\"primary\" name=\"action\" value=\"create\">Create group</button>\
+<button type=\"submit\" class=\"back\" name=\"action\" value=\"deny\" formnovalidate>Cancel</button></div></form>",
+        hidden(ctx),
+        e(creator.0),
+        e(handle),
+        e(domain),
+        e(display_name)
+    ));
+    b.push_str(&format!(
+        "<p class=\"alt\">Not making a group? <a href=\"{}\">Create an account</a></p>",
+        e(&screen_url(ctx, "sign-up"))
+    ));
+    page(br, "Create a group", &b)
 }
 
 pub fn error(br: &Brand, title: &str, msg: &str) -> String {
@@ -1419,7 +1516,7 @@ pub(crate) mod tests {
             server_name: "vlpds",
         };
         let rows = rollup::rows(&Request { scope, sets, client_id, loopback: false, names });
-        consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, &rows)
+        consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, None, &rows)
     }
 
     fn posted(html: &str) -> Vec<String> {
@@ -1442,7 +1539,10 @@ pub(crate) mod tests {
             loopback: false,
             server_name: "account.example",
         };
-        dump("recovery-key", &recovery_key(&Brand::default(), &ctx, "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "alice.cavu.social", None));
+        dump(
+            "recovery-key",
+            &recovery_key(&Brand::default(), &ctx, "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "alice.cavu.social", None),
+        );
         // a hostile handle or error text is shown as text
         let html = recovery_key(&Brand::default(), &ctx, "did:plc:abc", "<b>alice</b>.test", Some("no <i>luck</i>"));
         assert!(html.contains(RECOVERY_KEY_GUIDE), "{html}");
@@ -1571,7 +1671,7 @@ pub(crate) mod tests {
             warnings: vec!["<zx>".into()],
         };
         let ctx = Ctx { request_uri: "r", csrf: "c", client_id: "x", loopback: true, server_name: "s" };
-        let html = consent(&Brand::default(), &ctx, "d", "h", None, &[row]);
+        let html = consent(&Brand::default(), &ctx, "d", "h", None, None, &[row]);
         for bad in ["<zb>", "<zi>", "<zu>", "<zs>", "<zp>d", "<zt>", "<zw>", "<zx>", "<zo>", "<zg>"] {
             assert!(!html.contains(bad), "{bad}: {html}");
         }
@@ -1657,8 +1757,8 @@ pub(crate) mod tests {
             server_name: "pds.tidepool.example",
         };
         let rows = rollup::rows(&Request { scope, sets: &[], client_id: ctx.client_id, loopback: false, names: None });
-        let plain = consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, &rows);
-        let html = consent(&br, &ctx, "did:plc:abc", "alice.test", None, &rows);
+        let plain = consent(&Brand::default(), &ctx, "did:plc:abc", "alice.test", None, None, &rows);
+        let html = consent(&br, &ctx, "did:plc:abc", "alice.test", None, None, &rows);
         assert_eq!(card(&html), card(&plain), "the client block, rows and buttons are untouched");
         assert!(card(&html).contains(
             "<div class=\"client\"><b>app.example</b><code>https://app.example/client-metadata.json</code></div>"
@@ -1727,7 +1827,7 @@ pub(crate) mod tests {
         let scope = "atproto account:email repo:app.bsky.feed.post repo:app.bsky.feed.like blob:image/*";
         let rows = rollup::rows(&Request { scope, sets: &[], client_id, loopback: false, names: None });
         let pages = [
-            ("consent", consent(br, &ctx, "did:plc:abc", "alice.tidepool.example", None, &rows)),
+            ("consent", consent(br, &ctx, "did:plc:abc", "alice.tidepool.example", None, None, &rows)),
             (
                 "sign-in",
                 login(
@@ -1742,6 +1842,7 @@ pub(crate) mod tests {
                         providers: &[],
                         step_up: None,
                         owner_hint: false,
+                        owner_note: "",
                     },
                     "",
                 ),

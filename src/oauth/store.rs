@@ -113,9 +113,15 @@ pub struct RequestData {
     /// and `controller_epoch` are the controller's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller: Option<String>,
-    /// The controller's credential epoch at the approval.
+    /// The approving account's credential epoch at the approval: the
+    /// controller's (a character's request) or the member's (a group's).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub controller_epoch: String,
+    /// `--groups`: the request is for a group, approved by this member of
+    /// it, who signed in on this device. `did`, once set, is the group's;
+    /// the device login, passkey and `controller_epoch` are the member's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
     /// `--signup-recovery-key`: this request just made the account `did`,
     /// which may put a key of its own first in its rotation keys (the
     /// recovery key step) until `until`, once.
@@ -274,6 +280,12 @@ pub struct Session {
     pub controller: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub controller_epoch: String,
+    /// `--groups`: a group's session acts for this member
+    /// (RequestData::member), as far as the member's roles allow at each
+    /// request; it ends once they are no longer a member (checked at every
+    /// refresh) or (a member hosted here) their credential epoch changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 pub fn session_key(id: &str) -> String {
@@ -480,16 +492,32 @@ pub struct Authorization {
     pub updated_at: i64,
 }
 
-fn authz_key(client_id: &str) -> String {
-    format!("oauth/authz/{}", hash_secret(client_id))
+/// A group's consent is its member's: keyed by both, so one member's
+/// approval never covers another's.
+fn authz_key(client_id: &str, member: Option<&str>) -> String {
+    match member {
+        None => format!("oauth/authz/{}", hash_secret(client_id)),
+        Some(m) => format!("oauth/authz/{}", hash_secret(&format!("{client_id}\n{m}"))),
+    }
 }
 
-pub async fn get_authorization(app: &App, did: &str, client_id: &str) -> Result<Option<Authorization>, OAuthError> {
-    get(app, did, &authz_key(client_id)).await
+/// What `did` (as `member`, for a group) already approved for `client_id`.
+pub async fn get_authorization(
+    app: &App,
+    did: &str,
+    member: Option<&str>,
+    client_id: &str,
+) -> Result<Option<Authorization>, OAuthError> {
+    get(app, did, &authz_key(client_id, member)).await
 }
 
-pub async fn put_authorization(app: &App, did: &str, a: &Authorization) -> Result<(), OAuthError> {
-    put(app, did, &authz_key(&a.client_id), Some(a)).await
+pub async fn put_authorization(
+    app: &App,
+    did: &str,
+    member: Option<&str>,
+    a: &Authorization,
+) -> Result<(), OAuthError> {
+    put(app, did, &authz_key(&a.client_id, member), Some(a)).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -539,6 +567,7 @@ mod tests {
             ip: None,
             controller: None,
             controller_epoch: String::new(),
+            member: None,
         };
 
         let key = [7u8; 32];

@@ -289,6 +289,7 @@ async fn create_record(State(app): AppState, Auth(creds): Auth, body: RecordBody
     check_path(&inp.collection, inp.rkey.as_deref())?;
     check_rkey_slur(inp.rkey.as_deref())?;
     let rkey = inp.rkey.unwrap_or_else(|| app.tids.next().to_string());
+    super::group_acting::check_repo_write(&creds, &inp.collection, &rkey)?;
     let schema = crate::lexicon::resolve_record_schema(&app, &inp.collection, inp.validate).await;
     let (cid, bytes, blobs, status, decls) =
         encode_record(&mut inp.record, &inp.collection, &rkey, inp.validate, schema.as_deref())?;
@@ -365,6 +366,7 @@ async fn put_record(State(app): AppState, Auth(creds): Auth, body: RecordBody) -
     creds.need_repo(&inp.collection, "update")?;
     check_path(&inp.collection, Some(&inp.rkey))?;
     check_rkey_slur(Some(&inp.rkey))?;
+    super::group_acting::check_repo_write(&creds, &inp.collection, &inp.rkey)?;
     let schema = crate::lexicon::resolve_record_schema(&app, &inp.collection, inp.validate).await;
     let (cid, bytes, blobs, status, decls) =
         encode_record(&mut inp.record, &inp.collection, &inp.rkey, inp.validate, schema.as_deref())?;
@@ -491,6 +493,9 @@ async fn apply_writes(State(app): AppState, Auth(creds): Auth, body: RecordBody)
         check_path(&collection, rkey.as_deref())?;
         if action != "delete" {
             check_rkey_slur(rkey.as_deref())?;
+            if let Some(r) = rkey.as_deref() {
+                super::group_acting::check_repo_write(&creds, &collection, r)?;
+            }
         }
         if action != "delete" && !schemas.contains_key(&collection) {
             let s = crate::lexicon::resolve_record_schema(&app, &collection, inp.validate).await;

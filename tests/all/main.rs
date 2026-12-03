@@ -76,6 +76,7 @@ mod get_blocks_index;
 mod go_checker;
 mod group_gen;
 mod groups;
+mod groups_acting;
 mod ha_auth;
 mod ha_liveness;
 mod handle_domains;

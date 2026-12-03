@@ -308,6 +308,30 @@ pub(super) fn writer(creds: &Credentials, repo: &str) -> XResult<String> {
     Ok(did.to_string())
 }
 
+/// A group's session writes `org.atgrp.*` and label records held to their
+/// lexicons, whatever `validate` says (vivarium `mustValidate`).
+fn validate_for(creds: &Credentials, collection: &str, validate: Option<bool>) -> Option<bool> {
+    match creds.group().is_some() && crate::groups::check::must_validate(collection) {
+        true => Some(true),
+        false => validate,
+    }
+}
+
+/// Submits a record write batch: a group's session's through the group's
+/// checks (`group_acting::space_writes`), anyone else's as it is.
+async fn submit_writes(
+    app: &Arc<App>,
+    creds: &Credentials,
+    did: &str,
+    space: &Space,
+    writes: Vec<SpaceWrite>,
+) -> XResult<SpaceAck> {
+    match creds.group() {
+        Some(actor) => super::group_acting::space_writes(app, actor, did, space, writes).await,
+        None => submit_space(app, did, space, SpaceOp::Write { writes }).await,
+    }
+}
+
 struct Prepared {
     collection: String,
     rkey: String,
@@ -363,11 +387,12 @@ async fn create_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBo
     creds.need_space(&space.target(), SpaceAccess::Write("create", &collection))?;
     check_path(&collection, rkey.as_deref())?;
     let rkey = rkey.unwrap_or_else(|| app.tids.next().to_string());
+    let validate = validate_for(creds, &collection, validate);
     let p = prepare(app, collection, rkey, record, validate).await?;
     let _held = super::repo::check_blobs(app, &did, &p.decls).await?;
     let path = format!("{}/{}", p.collection, p.rkey);
     let w = SpaceWrite::Create { collection: p.collection, rkey: p.rkey, cid: p.cid, bytes: p.bytes, blobs: p.blobs };
-    submit_space(app, &did, &space, SpaceOp::Write { writes: vec![w] }).await?;
+    submit_writes(app, creds, &did, &space, vec![w]).await?;
     Ok(Json(with_status(json!({"uri": space.record_uri(&did, &path), "cid": p.cid.to_string()}), p.status)))
 }
 
@@ -399,6 +424,7 @@ async fn put_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBody)
         // neither would do: the refusal names the create scope, as for a new record
         creds.need_space(&t, SpaceAccess::Write("create", &collection))?;
     }
+    let validate = validate_for(creds, &collection, validate);
     let p = prepare(app, collection, rkey, record, validate).await?;
     let _held = super::repo::check_blobs(app, &did, &p.decls).await?;
     let path = format!("{}/{}", p.collection, p.rkey);
@@ -411,7 +437,7 @@ async fn put_record_inner(app: &Arc<App>, creds: &Credentials, body: RecordBody)
         must_exist: false,
         put: Some(put).filter(|p| p.create.is_some() || p.update.is_some()),
     };
-    submit_space(app, &did, &space, SpaceOp::Write { writes: vec![w] }).await?;
+    submit_writes(app, creds, &did, &space, vec![w]).await?;
     Ok(Json(with_status(json!({"uri": space.record_uri(&did, &path), "cid": p.cid.to_string()}), p.status)))
 }
 
@@ -429,7 +455,7 @@ async fn delete_record(State(app): AppState, Auth(creds): Auth, Json(inp): Json<
     r
 }
 
-async fn delete_record_inner(app: &App, creds: &Credentials, inp: DeleteRecordIn) -> XResult<Json<J>> {
+async fn delete_record_inner(app: &Arc<App>, creds: &Credentials, inp: DeleteRecordIn) -> XResult<Json<J>> {
     spaces(app)?;
     let space = Space::parse(&inp.space)?;
     crate::ratelimit::check_space_write(creds.did(), crate::ratelimit::DELETE_POINTS)?;
@@ -439,7 +465,7 @@ async fn delete_record_inner(app: &App, creds: &Credentials, inp: DeleteRecordIn
     check_path(&inp.collection, Some(&inp.rkey))?;
     // idempotent, as com.atproto.repo.deleteRecord is
     let w = SpaceWrite::Delete { collection: inp.collection, rkey: inp.rkey, must_exist: false };
-    submit_space(app, &did, &space, SpaceOp::Write { writes: vec![w] }).await?;
+    submit_writes(app, creds, &did, &space, vec![w]).await?;
     Ok(Json(json!({})))
 }
 
@@ -507,6 +533,7 @@ async fn apply_writes_inner(app: &Arc<App>, creds: &Credentials, body: RecordBod
             (_, None) => return Err(XrpcError::bad("InvalidRequest", "update requires rkey")),
         };
         let value = w.get_mut("value").map(|x| std::mem::replace(x, JsonValue::Null)).unwrap_or(JsonValue::Null);
+        let validate = validate_for(creds, &collection, validate);
         let p = prepare(app, collection, rkey, value, validate).await?;
         statuses.push(p.status);
         decls.extend(p.decls);
@@ -530,7 +557,7 @@ async fn apply_writes_inner(app: &Arc<App>, creds: &Credentials, body: RecordBod
         });
     }
     let _held = super::repo::check_blobs(app, &did, &decls).await?;
-    let results = match submit_space(app, &did, &space, SpaceOp::Write { writes: ops }).await? {
+    let results = match submit_writes(app, creds, &did, &space, ops).await? {
         SpaceAck::Write { results, .. } => results,
         _ => return Err(XrpcError::internal("unexpected space ack")),
     };
@@ -1502,10 +1529,18 @@ async fn authorize(app: &App, inp: AuthorizeIn) -> XResult<Json<J>> {
     let mint =
         token::Mint { iss: &space.authority, sub: &space.uri, key_id: Some(&inp.credential_key), ..Default::default() };
     let now = vlatproto::tid::now_micros() as i64 / 1_000_000;
-    let cred = token::encode(TokenType::Credential, &mint, "ES256K", now, &token::new_jti(), |b| {
+    let jti = token::new_jti();
+    let cred = token::encode(TokenType::Credential, &mint, "ES256K", now, &jti, |b| {
         Ok::<_, std::convert::Infallible>(key.sign(b))
     })
     .map_err(|e| XrpcError::internal(format!("space credential: {e:?}")))?;
+    // a group's member's, so that losing read revokes it (group_acting::follow)
+    if let (crate::space::rows::Policy::Group(_), Some(user)) =
+        (&row.policy, repo.as_deref().filter(|u| *u != space.authority))
+    {
+        let exp = now + TokenType::Credential.default_lifetime_secs();
+        super::group_acting::issued(app, &space.authority, &space.uri, user, &jti, exp).await?;
+    }
     if let (Some((id, n)), Some(inp)) = (notify, &inp.notify) {
         let exp = now + TokenType::Credential.default_lifetime_secs();
         register(app, &space, id, n, &inp.token, exp as u64 * 1_000_000).await?;
@@ -1892,7 +1927,7 @@ pub(super) async fn authority_hosted(app: &App, authority: &str) -> XResult<bool
 /// Asks every live peer to re-read the revocations (and, with `block`, to
 /// refuse that space's credentials); a peer that misses it is asked again in
 /// the background.
-async fn nudge_revocation_peers(app: &Arc<App>, block: Option<&str>) {
+pub(super) async fn nudge_revocation_peers(app: &Arc<App>, block: Option<&str>) {
     let Some(c) = &app.cluster else { return };
     let me = c.cfg.node_id.clone();
     let block = block.map(str::to_string);
