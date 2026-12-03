@@ -481,7 +481,8 @@ the account it's working as (the signed-in account, or one of its
   an invite or withdraw a request. A member sees their roles, the members
   and the roles, and can leave. What else shows depends on what their roles
   hold: changing members' roles and removing members, answering join
-  requests, inviting by handle or DID and revoking invites, creating,
+  requests, inviting by handle or DID and revoking invites, join links and
+  invites by email, email notices, downloading the moderation history, creating,
   editing and deleting roles (display name, description, permissions picked
   from the `org.atgrp.*` permission sets, which roles it can assign, and
   whether new members get it), and editing the group's name, description
@@ -515,6 +516,9 @@ App passwords and OAuth tokens from other apps can't use them.
 | `listMyInvites`, `createInbox` | the account's inbox and the invites in it from groups here |
 | `listSessions` (`group`), `revokeSession` (`group`, `id`) | the apps signed in to the group: the account's own, or everyone's for a member holding `authManageAdmin` (`all: true`). Each has `id`, `kind` (`oauth` or `appPassword`), `member`, `handle`, `clientId` and `scope` or `appPassword`, `signedInAt`, `refreshedAt` and `expiresAt`. A session that isn't the caller's to end is `403 Forbidden`, a missing one `400 NotFound` |
 | `createAppPassword` (`group`, `name`, `privileged?`, `scopes?`), `listAppPasswords` (`group`), `revokeAppPassword` (`group`, `name`) | the group's app passwords, as above. `createAppPassword` answers with the password, once; the listing has `name`, `member`, `handle`, `createdAt`, `privileged` and `scopes` |
+| `createJoinLink`, `listJoinLinks`, `revokeJoinLink`, `joinByLink`, `inviteByEmail` | [join links](#join-links) and [invites by email](#invites-by-email) |
+| `setNotices` | turns the account's [email notices](#email-notices) for the group on or off |
+| `exportModeration` | the group's [moderation history](#exporting-the-moderation-history) as JSON lines |
 
 Writes count against the member's `space-write-hour` and `space-write-day`
 limits. On a cluster, a method naming a `group` runs on the node holding
@@ -525,6 +529,104 @@ The server notes each invite a group here writes, from this page or from a
 group's own session (`_invites:{invitee}`, see [Storage](#storage)), so the
 invitee's page can find it. The page also reads the writer set of the
 invitee's inbox, when the inbox is on this server.
+
+## Join links
+
+A member whose roles may invite (those that may write an `org.atgrp.invite`;
+`authManageMembers` does) can make a *join link* on the group's page.
+Whoever opens it and signs in here joins the group, whatever its
+`joinPolicy`, as an invite admits its recipient. Neither the spec nor the
+reference group host has join links: they are this server's own, and work
+only for accounts here.
+
+A link may have an expiry, a number of people it lets in (1 to 10,000, or
+any number), and roles it gives on top of the group's default roles, each
+one its maker may assign (`NotAssignable` otherwise). Its code (16 letters
+and digits in groups of four, 80 bits) is shown once, when it's made: the
+server keeps only a keyed hash of it. The group's page lists the links by
+the code's last four letters, with their uses, maker and state, and any
+member who may invite can revoke one.
+
+A link stops working when it expires, has let in as many people as it may,
+is revoked, or its maker may no longer make it: they left, or lost the role
+that let them invite or assign its roles. Someone already in the group who
+opens one stays as they are and spends no use.
+
+| Method | What it does | Refusals |
+|---|---|---|
+| `createJoinLink` (`group`, `expiresAt?`, `maxUses?`, `roles?`) | a new link: its `code`, the join page's `url`, and the link as `listJoinLinks` shows it | `Forbidden`, `NotAssignable`, `InvalidRequest` (an expiry in the past, `maxUses` out of range, a role the group doesn't have, 200 links already) |
+| `listJoinLinks` (`group`) | the group's links, newest first: `id`, `createdBy`, `createdAt`, `expiresAt`, `maxUses`, `uses`, `roles`, `email`, `hint`, `state` (`live`, `expired`, `usedUp`) | `Forbidden` |
+| `revokeJoinLink` (`group`, `id`) | deletes one | `Forbidden`, `JoinLinkNotFound` |
+| `getJoinLink` (`group`, `code`), no session | what the join page shows: the group's DID and handle; its name, description and join policy when the link works or the group is public; `state` (`live`, `expired`, `usedUp`, `notFound`); a live link's expiry, roles and whether it's for one person | `GroupNotFound` |
+| `joinByLink` (`group`, `code`) | joins the signed-in account, answering as `requestJoin` does | `JoinLinkNotFound`, `JoinLinkExpired`, `JoinLinkUsedUp`, and `requestJoin`'s own |
+
+These are account page methods (`vlpds.groups.*`, the account's own full
+session) except `getJoinLink`. Making, revoking and joining count against
+the member's `space-write-hour` and `space-write-day` limits.
+
+### The join page
+
+A link is `https://<this server>/groups/join/<group DID>/<code>`. The page
+shows the group's name and description (a private group's only while the
+link works) and what the link does. Signed in, joining is one click.
+Signed out, the visitor signs in there, or makes an account and comes back
+to it. Someone whose account is on another server is told the link needs an
+account here, and shown the group's handle and DID to ask to join from
+their own server's app; joining from elsewhere with a link isn't built.
+
+## Invites by email
+
+With a mailer configured (`--email-smtp-url` or `--email-api-url`, see
+[Email](email-and-moderation.md#email)), a member who may invite can enter
+an email address on the group's page (`vlpds.groups.inviteByEmail`:
+`group`, `email`, `message?`, `expiresAt?`).
+The server mails it a link for one person, working for a week unless the
+inviter says otherwise, with the inviter's handle and message. Whoever
+redeems the link while signed in joins, as with any link, and the group's
+page lists it with the address it went to.
+
+Nothing looks the address up. The answer, the mail and the limits are the
+same whether or not it belongs to an account here, and the mail isn't
+filed under any account. Each invite spends the inviter's
+`group-invite-mail` (20 a day) and then the [mail
+budgets](email-and-moderation.md#mail-budgets), with the recipient counted
+as `mailto:{address}` as a sign-up code's is. Without a mailer the method
+answers `InvalidRequest`, and the page doesn't offer it. A malformed
+address is `InvalidEmail`.
+
+## Email notices
+
+With a mailer configured, the server mails a group's members when there's
+something for them to answer:
+
+- a new request to join, to those whose roles answer requests
+  (`listJoinRequests`; `authManageMembers` holds it). Asking again isn't a
+  new request.
+- a new report, to those whose roles work the moderation queue
+  (`mod.querySubjects`; `authModerate` holds it). It doesn't name the
+  reporter.
+
+Only members hosted here, active, with a confirmed email, are mailed, and
+each gets at most one mail an hour per group and kind: what comes in
+during the hour waits on the group's page. Each mail spends the [mail
+budgets](email-and-moderation.md#mail-budgets) like any account mail, and a
+spent budget drops it.
+
+A member turns either kind off for a group on the group's page
+(`vlpds.groups.setNotices`: `group`, `joinRequests?`, `reports?`), or with
+the link in the mail, which opens `/groups/notices` and needs no sign-in
+(`vlpds.groups.turnOffNotices`: `group`, `member`, `kind`, and the server's
+signature, `InvalidToken` otherwise). `getGroup` answers `notices`, the
+kinds the member's roles would get and whether each is on.
+
+## Exporting the moderation history
+
+A member whose roles may query the moderation queue (`authModerate`) can
+download the group's whole moderation history from its page
+(`vlpds.groups.exportModeration`, `group`): one `org.atgrp.mod.defs#eventView`
+per line, oldest first, naming who acted, as `application/jsonl`. The spec
+leaves an export to the host, and the reference group host has none. Anyone
+else gets `403 Forbidden`.
 
 ## Storage
 
@@ -548,6 +650,11 @@ Outside Spaces' own rows:
   wrote an invite in someone's inbox, for their account page. It is
   checked against the group's records whenever it is read, and dropped once
   none of its invites is live.
+- `grplink/{digest}` (private, on the group): the group's join links
+  (`id`, maker, expiry, uses, roles, the address an invite by email went
+  to). `digest` is a keyed hash of the code; the code isn't stored.
+- `grpnotice/{member}` (private, on the group): the notices a member turned
+  off for the group, and when each kind was last mailed to them.
 - OAuth sessions and remembered consent for a group carry the member.
 - A group's app passwords are an account's app password rows (`apppass/`,
   `apphash/`, private, on the group) with a `member`, and the sessions made
@@ -609,7 +716,12 @@ Known differences:
   migration session would be a group session with no member. A group can
   move out of this server, not into it yet.
 - On the account page: groups hosted on other servers, invites from them,
-  and a moderation queue.
+  and a moderation queue (the history can be downloaded).
+- Joining with a link from another server: a link works only for an
+  account here.
+- Notices to members hosted elsewhere, and digests: a member here gets at
+  most one mail an hour per group and kind, and nothing collects what
+  came in meanwhile.
 - On a cluster, the sign-in chooser and consent read a group's records only
   on the node holding its shard: a member signing in through another node
   doesn't see the group yet.

@@ -555,7 +555,8 @@ async fn xrpc_target(
         && (crate::groups::join::PERSON_METHODS.contains(&nsid)
             || crate::groups::moderation::PERSON_METHODS.contains(&nsid)
             || crate::xrpc::groups_admin::METHODS.contains(&nsid)
-            || crate::xrpc::groups_account::GROUP_ROUTED.contains(&nsid))
+            || crate::xrpc::groups_account::GROUP_ROUTED.contains(&nsid)
+            || crate::xrpc::groups_links::GROUP_ROUTED.contains(&nsid))
     {
         return group_target(req).await;
     }

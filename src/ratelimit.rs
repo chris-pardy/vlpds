@@ -462,9 +462,20 @@ limit!(
     5
 );
 
+// --groups: each invite by email mails an address nobody here vouched for.
+limit!(
+    GROUP_INVITE_MAIL,
+    53,
+    "group-invite-mail",
+    Did,
+    "group invites by email (vlpds.groups.inviteByEmail), per inviting member",
+    DAY,
+    20
+);
+
 pub const DEFAULT_MAIL_DAILY_BUDGET: u32 = 900;
 
-pub const BUILTIN: [&Limit; 53] = [
+pub const BUILTIN: [&Limit; 54] = [
     &GLOBAL_IP,
     &GET_REPO,
     &CREATE_SESSION_DAY,
@@ -518,6 +529,7 @@ pub const BUILTIN: [&Limit; 53] = [
     &SPACE_NOTIFY_IN_DAY,
     &SIGNUP_PENDING_IP,
     &SIGNUP_MAIL_ADDRESS,
+    &GROUP_INVITE_MAIL,
 ];
 
 /// A confidential client's backend calls these for all of its users from

@@ -115,6 +115,30 @@ pub enum Email<'a> {
         code: &'a str,
         link: &'a str,
     },
+    /// An invite to a group hosted here, by email (vlpds's own, `--groups`):
+    /// a single-use join link. No token. Says nothing about whether the
+    /// address has an account here.
+    GroupInvite {
+        /// The group's display name.
+        group: &'a str,
+        /// The inviting member's handle.
+        inviter: &'a str,
+        message: Option<&'a str>,
+        link: &'a str,
+        /// When the link stops working, as people read it.
+        until: &'a str,
+    },
+    /// A join request or a report in a group, to its members who answer
+    /// them (vlpds's own, `--groups`). No token.
+    GroupNotice {
+        group: &'a str,
+        /// One sentence.
+        what: &'a str,
+        /// The group's page.
+        link: &'a str,
+        /// Turns these mails off for this group.
+        off_link: &'a str,
+    },
 }
 
 /// [`Email::SecurityChange`]'s purpose (mail budgets, metrics).
@@ -122,6 +146,12 @@ pub const SECURITY_PURPOSE: &str = "security_change";
 
 /// [`Email::ConfirmSignup`]'s purpose.
 pub const SIGNUP_PURPOSE: &str = "confirm_signup";
+
+/// [`Email::GroupInvite`]'s purpose.
+pub const GROUP_INVITE_PURPOSE: &str = "group_invite";
+
+/// [`Email::GroupNotice`]'s purpose.
+pub const GROUP_NOTICE_PURPOSE: &str = "group_notice";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
@@ -143,6 +173,8 @@ impl Email<'_> {
             Email::SignInAlert { .. } => "sign_in_alert",
             Email::SecurityChange { .. } => SECURITY_PURPOSE,
             Email::ConfirmSignup { .. } => SIGNUP_PURPOSE,
+            Email::GroupInvite { .. } => GROUP_INVITE_PURPOSE,
+            Email::GroupNotice { .. } => GROUP_NOTICE_PURPOSE,
         }
     }
 
@@ -155,7 +187,10 @@ impl Email<'_> {
             | Email::PlcOperation { token }
             | Email::SignInAuthFactor { token, .. }
             | Email::ConfirmSignup { code: token, .. } => token,
-            Email::SignInAlert { .. } | Email::SecurityChange { .. } => "",
+            Email::SignInAlert { .. }
+            | Email::SecurityChange { .. }
+            | Email::GroupInvite { .. }
+            | Email::GroupNotice { .. } => "",
         }
     }
 
@@ -171,6 +206,8 @@ impl Email<'_> {
             Email::SignInAlert { .. } => "New Sign-in to Your Account",
             Email::SecurityChange { .. } => "Your Account's Sign-in Settings Changed",
             Email::ConfirmSignup { .. } => "Confirm Your Email to Create Your Account",
+            Email::GroupInvite { .. } => "You're Invited to Join a Group",
+            Email::GroupNotice { .. } => "Activity in Your Group",
         }
     }
 
@@ -325,6 +362,52 @@ impl Email<'_> {
                 intro_txt: format!("To finish creating your account @{handle}, enter this code on the sign-up page, or open this link to confirm with one click:\n{link}"),
                 outro_txt: "The code and link work for 24 hours, on any device. If you didn't sign up, you can ignore this email: no account is created without it.".into(),
             },
+            Email::GroupInvite { group, inviter, message, link, until } => {
+                let mut lines = vec![group.to_string()];
+                if let Some(m) = message {
+                    lines.push(format!("\u{201c}{m}\u{201d} \u{2014} @{inviter}"));
+                }
+                lines.push(format!("The link works once, until {until}."));
+                details = Some(lines);
+                let service = b.service_name(public_url);
+                Slots {
+                    title: "You're invited",
+                    preheader: format!("@{inviter} invited you to join {group}."),
+                    intro: format!(
+                        "<span\n                        style='color:{color}'\n                      >@<!-- -->{}</span><!-- -->\n                      invited you to join a group on {}. To join,<!-- -->\n                      <a\n                        href='{}'\n                        style='color:{color};text-decoration:none;text-decoration-line:underline;font-size:16px;letter-spacing:0.25px'\n                        target='_blank'\n                      >open the invite</a>.",
+                        esc(inviter),
+                        esc(&service),
+                        esc(link)
+                    ),
+                    intro_style: PAD_RIGHT,
+                    outro: format!(
+                        "The link joins the account you sign in with there. If you have no account on<!-- -->\n                      {}<!-- -->\n                      yet, you can make one from the link. If you weren&#x27;t expecting this, you can ignore this email.",
+                        esc(&service)
+                    ),
+                    outro_style: "",
+                    intro_txt: format!("@{inviter} invited you to join a group on {service}. To join, open the invite:\n{link}"),
+                    outro_txt: format!("The link joins the account you sign in with there. If you have no account on {service} yet, you can make one from the link. If you weren't expecting this, you can ignore this email."),
+                }
+            }
+            Email::GroupNotice { group, what, link, off_link } => {
+                details = Some(vec![group.to_string(), what.to_string()]);
+                Slots {
+                    title: "Group activity",
+                    preheader: what.to_string(),
+                    intro: format!(
+                        "There's something for you to answer in a group you help run. Open the<!-- -->\n                      <a\n                        href='{}'\n                        style='color:{color};text-decoration:none;text-decoration-line:underline;font-size:16px;letter-spacing:0.25px'\n                        target='_blank'\n                      >group&#x27;s page</a>.",
+                        esc(link)
+                    ),
+                    intro_style: PAD_RIGHT,
+                    outro: format!(
+                        "You get at most one of these an hour for each kind of activity in each group. To stop them for this group,<!-- -->\n                      <a\n                        href='{}'\n                        style='{LINK_STYLE}'\n                        target='_blank'\n                      >turn these emails off.</a>",
+                        esc(off_link)
+                    ),
+                    outro_style: "",
+                    intro_txt: format!("There's something for you to answer in a group you help run. Open the group's page:\n{link}"),
+                    outro_txt: format!("You get at most one of these an hour for each kind of activity in each group. To stop them for this group, turn these emails off: {off_link}"),
+                }
+            }
         };
 
         let name = b.service_name(public_url);
@@ -674,6 +757,42 @@ mod tests {
         assert!(r.text.contains("no account is created without it"), "{}", r.text);
         let r = Email::ConfirmSignup { handle: "<b>x.test", code: "1", link }.render(&Branding::default(), URL);
         assert!(r.html.contains("&lt;b&gt;x.test") && !r.html.contains("<b>x"), "{}", r.html);
+    }
+
+    #[test]
+    fn group_mail() {
+        let link = "https://pds.example.com/groups/join/did:plc:g/abcd-efgh-ijkl-mnop";
+        let e = Email::GroupInvite {
+            group: "<i>Garden</i> Club",
+            inviter: "alice.test",
+            message: Some("come grow things"),
+            link,
+            until: "2026-10-08 00:00 UTC",
+        };
+        assert_eq!((e.purpose(), e.token()), ("group_invite", ""));
+        let r = e.render(&Branding::default(), URL);
+        assert_eq!(r.subject, "You're Invited to Join a Group");
+        assert!(!r.html.contains("{{") && !r.html.contains("<i>"), "{}", r.html);
+        assert!(r.html.contains("&lt;i&gt;Garden&lt;/i&gt; Club"), "{}", r.html);
+        assert!(r.html.contains(&format!("href='{link}'")), "{}", r.html);
+        assert!(r.text.contains(&format!("open the invite:\n{link}")), "{}", r.text);
+        assert!(r.text.contains("\u{201c}come grow things\u{201d} \u{2014} @alice.test"), "{}", r.text);
+        assert!(r.text.contains("until 2026-10-08 00:00 UTC"), "{}", r.text);
+        assert!(r.text.contains("on pds.example.com PDS"), "{}", r.text);
+
+        let e = Email::GroupNotice {
+            group: "Garden Club",
+            what: "@bob.test asked to join.",
+            link: "https://pds.example.com/account/groups/did:plc:g",
+            off_link: "https://pds.example.com/groups/notices?x=1&y=2",
+        };
+        assert_eq!((e.purpose(), e.token()), ("group_notice", ""));
+        let r = e.render(&Branding::default(), URL);
+        assert_eq!(r.subject, "Activity in Your Group");
+        assert!(!r.html.contains("{{"), "{}", r.html);
+        assert!(r.html.contains("href='https://pds.example.com/groups/notices?x=1&amp;y=2'"), "{}", r.html);
+        assert!(r.text.contains("Garden Club\n@bob.test asked to join."), "{}", r.text);
+        assert!(r.text.contains("turn these emails off: https://pds.example.com/groups/notices?x=1&y=2"), "{}", r.text);
     }
 
     #[test]

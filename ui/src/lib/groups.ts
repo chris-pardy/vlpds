@@ -38,6 +38,8 @@ export type Abilities = {
   config: boolean
   invite: boolean
   requests: boolean
+  /** Works the moderation queue (may export its history). */
+  moderate: boolean
   /** Role IDs they may give out or take away; `*` for every role. */
   assign: string[]
 }
@@ -57,6 +59,44 @@ export type Group = {
   roles?: Role[]
   members?: Member[]
   permissionSets?: PermissionSet[]
+  /** Whether this server sends email (invites by email need it). */
+  mail?: boolean
+  /** The email notices the member's roles would get here, and whether each is on. */
+  notices?: Partial<Record<NoticeKind, boolean>>
+}
+
+export type NoticeKind = 'joinRequests' | 'reports'
+
+export const NOTICE_KINDS: { kind: NoticeKind; label: string; hint: string }[] = [
+  { kind: 'joinRequests', label: 'Requests to join', hint: 'When someone asks to join and the group waits on an answer.' },
+  { kind: 'reports', label: 'Reports', hint: 'When someone reports an account or a post in the group.' },
+]
+
+export type LinkState = 'live' | 'expired' | 'usedUp' | 'notFound'
+
+/** A join link as the group's page lists it (the code itself is shown once, when it's made). */
+export type JoinLink = {
+  id: string
+  createdBy: string
+  createdByHandle?: string | null
+  createdAt: string
+  expiresAt?: string | null
+  maxUses?: number | null
+  uses: number
+  roles: string[]
+  email?: string | null
+  /** The code's last four letters. */
+  hint: string
+  state: LinkState
+}
+
+/** vlpds.groups.getJoinLink: what the join page shows. */
+export type LinkPeek = {
+  group: { did: string; handle: string; public: boolean; displayName?: string; description?: string | null; joinPolicy?: JoinPolicy }
+  state: LinkState
+  expiresAt?: string | null
+  roles?: string[]
+  single?: boolean
 }
 
 export type JoinRequest = { member: string; handle?: string | null; createdAt: string; message?: string }
@@ -170,4 +210,29 @@ export function appPasswordAccess(p: Pick<GroupAppPassword, 'privileged' | 'scop
   const scopes = p.scopes?.split(' ').filter((s) => s && s !== 'atproto') ?? []
   const what = scopes.length === 0 ? 'As far as the roles go' : `Only ${scopes.length} permission${scopes.length === 1 ? '' : 's'}, within the roles`
   return p.privileged ? `${what}, with DMs` : what
+}
+
+/** How many more people a link lets in, in words. */
+export function usesLabel(l: Pick<JoinLink, 'uses' | 'maxUses'>): string {
+  if (l.maxUses == null) return l.uses === 1 ? 'used once' : `used ${l.uses} times`
+  return `${l.uses} of ${l.maxUses} used`
+}
+
+/** A link's state in words. */
+export function linkStateLabel(state: LinkState): string {
+  return { live: 'works', expired: 'expired', usedUp: 'used up', notFound: 'no longer works' }[state] ?? state
+}
+
+/** The join page for a code: /groups/join/{group}/{code}. */
+export function joinPath(group: string, code: string): string {
+  return `/groups/join/${encodeURIComponent(group)}/${encodeURIComponent(code)}`
+}
+
+/**
+ * Where to go after signing up from the join page (`?next=`): a page of this app's own, or
+ * nowhere. Never another site.
+ */
+export function safeNext(next: string | null | undefined): string | undefined {
+  if (!next || !next.startsWith('/') || next.startsWith('//') || next.includes('\\')) return undefined
+  return next.startsWith('/groups/join/') || next === '/account' || next.startsWith('/account/') ? next : undefined
 }

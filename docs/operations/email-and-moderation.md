@@ -104,6 +104,8 @@ plus HTML (`multipart/alternative`), its own sign-in alert in the same layout, a
 | Sign-in alert | New Sign-in to Your Account | `sign_in_alert` | a sign-in from a new device (vlpds's own, see [Sign-in alerts](../oauth-2fa.md#sign-in-alerts-and-recent-sign-ins)) |
 | Sign-up code | Confirm Your Email to Create Your Account | `confirm_signup` | a sign-up waiting for its email, its resends and a changed address (vlpds's own, see [Confirming the email before the account](#confirming-the-email-before-the-account)) |
 | Sign-in settings change | Your Account's Sign-in Settings Changed | `security_change` | a passkey added, renamed, removed or refused as a copy, new recovery codes, TOTP turned on or off, or the operator's second-factor reset (vlpds's own, see [Passkeys](../oauth-2fa.md#passkeys)) |
+| Group invite | You're Invited to Join a Group | `group_invite` | a member inviting an address to a group (`--groups`, see [Groups](groups.md#invites-by-email)) |
+| Group notice | Activity in Your Group | `group_notice` | a join request or a report in a group, to the members who answer them (`--groups`, see [Groups](groups.md#email-notices)) |
 | Moderation | the moderator's subject | `admin` | admin `sendEmail` |
 
 ### Mail budgets
@@ -124,6 +126,8 @@ everything else. Admin `sendEmail` is exempt from all three.
 | `requestPlcOperationSignature` | 5 / hour, 15 / day | DID | 429 (the reference has no limit here) |
 | sign-in code de-dup | one new code per 60 s | DID | no new mail (the live code still works) · `reason="dedup"` |
 | sign-up codes (`signup-mail-address`) | 5 / day, and a resend a minute apart | the address (no account exists yet) | the "Check your email" page says so, and the last code keeps working |
+| group invites (`group-invite-mail`) | 20 / day | the inviting member | 429. The address spends `mail-recipient-*` as `mailto:{address}`, so nothing tells whether it has an account here |
+| group notices | one an hour per group, member and kind | the member, in the group's private state | not mailed. They also spend the three budgets above, and a spent one drops the notice |
 | sign-in alerts | 3 / UTC day, only for a device unseen in 180 days | the account, in its private state | not mailed, the sign-in still works. The alerts also spend the three budgets above, and a spent one drops the alert |
 
 The other mailing endpoints keep the reference's limits. `requestEmailConfirmation`,

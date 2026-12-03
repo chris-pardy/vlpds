@@ -11,8 +11,9 @@
 pub mod check;
 pub mod gen;
 pub mod join;
-pub mod moderation;
+pub mod links;
 pub mod model;
+pub mod moderation;
 pub mod perms;
 pub mod view;
 

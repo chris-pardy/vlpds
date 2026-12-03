@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import { Confirm, CopyText, DomainAffix, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, Spinner } from '../../components/ui'
+import { Confirm, CopyText, DomainAffix, Empty, ErrorNotice, Field, Loading, Notice, PageHead, Panel, saveBlob, Spinner } from '../../components/ui'
 import { domainOf } from '../../lib/domains'
 import { fmtTime, short } from '../../lib/format'
 import {
@@ -9,16 +9,21 @@ import {
   inviteKey,
   JOIN_POLICIES,
   joinPolicyLabel,
+  linkStateLabel,
+  NOTICE_KINDS,
   permissionLabel,
   roleName,
   sessionApp,
   splitPermissions,
+  usesLabel,
   validRoleId,
   who,
   type Group,
   type GroupAppPassword,
   type GroupSession,
   type Invite,
+  type JoinLink,
+  type NoticeKind,
   type JoinPolicy,
   type JoinRequest,
   type Member,
@@ -352,6 +357,9 @@ export function GroupPage({ did }: { did: string }) {
       {d.can.requests && <Requests g={d} reload={g.reload} />}
       {d.can.invite && <Invites g={d} />}
       {d.member && <Apps g={d} />}
+      {d.can.invite && <JoinLinks g={d} />}
+      {d.notices && Object.keys(d.notices).length > 0 && <Notices g={d} />}
+      {d.can.moderate && <ModerationExport g={d} />}
       {d.roles && <Roles g={d} reload={g.reload} />}
       {(d.can.about || d.can.config) && <Settings g={d} reload={g.reload} />}
     </>
@@ -942,6 +950,232 @@ function Apps({ g }: { g: Group }) {
         </Confirm>
       </Panel>
     </>
+  )
+}
+
+const USES = [
+  { n: 0, label: 'Any number of people' },
+  { n: 1, label: 'One person' },
+  { n: 10, label: '10 people' },
+  { n: 100, label: '100 people' },
+]
+
+/** Join links (and invites by email, which are links for one person): for members who may invite. */
+function JoinLinks({ g }: { g: Group }) {
+  const list = useLoad<{ links: JoinLink[] }>(() => acall('vlpds.groups.listJoinLinks', { params: { group: g.did } }), [g.did])
+  const [days, setDays] = useState(7)
+  const [uses, setUses] = useState(0)
+  const [extra, setExtra] = useState<string[]>([])
+  const [made, setMade] = useState<string>()
+  const [email, setEmail] = useState('')
+  const [message, setMessage] = useState('')
+  const [mailed, setMailed] = useState<string>()
+  const make = useAction(async () => {
+    const r = await acall('vlpds.groups.createJoinLink', {
+      body: { group: g.did, expiresAt: expiryIn(days), maxUses: uses || undefined, roles: extra },
+    })
+    setMade(r.url)
+    list.reload()
+  })
+  const send = useAction(async () => {
+    await acall('vlpds.groups.inviteByEmail', { body: { group: g.did, email: email.trim(), message: message.trim() || undefined } })
+    setMailed(email.trim())
+    setEmail('')
+    setMessage('')
+    list.reload()
+  })
+  const revoke = useAction(async (l: JoinLink) => {
+    await acall('vlpds.groups.revokeJoinLink', { body: { group: g.did, id: l.id } })
+    list.reload()
+  })
+  const links = list.data?.links ?? []
+  // roles a link may give on top of the default ones
+  const grantable = (g.roles ?? []).filter((r) => !r.default && assigns(g.can.assign, r.id))
+  return (
+    <>
+      <Panel
+        title="Join links"
+        desc="Whoever opens a link and signs in here joins, whatever the joining rule. A link stops working when it expires, runs out of uses or is revoked, or when whoever made it may no longer invite."
+        flush={links.length > 0}
+        id="group-links"
+      >
+        <ErrorNotice error={list.error || revoke.error} />
+        {list.loading && !list.data ? (
+          <Loading />
+        ) : links.length === 0 ? (
+          <Empty title="No join links" />
+        ) : (
+          <div className="table-wrap">
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Link</th>
+                  <th className="hide-sm">Made</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {links.map((l) => (
+                  <tr key={l.id}>
+                    <td className="break">
+                      <b>{l.email ? `Emailed to ${l.email}` : <span className="mono">…{l.hint}</span>}</b>
+                      <div className="small muted">
+                        {usesLabel(l)} · {linkStateLabel(l.state)}
+                        {l.state === 'live' && l.expiresAt && ` until ${fmtTime(l.expiresAt)}`}
+                      </div>
+                      {l.roles.length > 0 && (
+                        <div className="small">
+                          Also gives <RolePills ids={l.roles} roles={g.roles} />
+                        </div>
+                      )}
+                    </td>
+                    <td className="hide-sm nowrap">
+                      {fmtTime(l.createdAt)}
+                      <div className="small muted">by {who({ did: l.createdBy, handle: l.createdByHandle })}</div>
+                    </td>
+                    <td className="num">
+                      <button type="button" className="btn sm danger" disabled={revoke.busy} onClick={() => revoke.run(l)}>
+                        Revoke
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+      <Panel title="Make a join link" id="group-link-new">
+        {made && (
+          <Notice kind="ok">
+            Copy it now: it isn't shown again. <CopyText text={made} />
+          </Notice>
+        )}
+        <ErrorNotice error={make.error} />
+        <form
+          onSubmit={(e) => {
+            e.preventDefault()
+            setMade(undefined)
+            void make.run()
+          }}
+          className="stack"
+        >
+          <Field label="Lets in">
+            <select value={uses} onChange={(e) => setUses(Number(e.target.value))}>
+              {USES.map((x) => (
+                <option key={x.n} value={x.n}>
+                  {x.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Expires">
+            <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
+              {EXPIRY.map((x) => (
+                <option key={x.days} value={x.days}>
+                  {x.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          {grantable.length > 0 && (
+            <Field label="Also gives" hint="On top of the roles every new member gets.">
+              <div className="stack" style={{ gap: 4 }}>
+                {grantable.map((r) => (
+                  <label key={r.id} className="check">
+                    <input
+                      type="checkbox"
+                      checked={extra.includes(r.id)}
+                      onChange={(e) => setExtra(e.target.checked ? [...extra, r.id] : extra.filter((x) => x !== r.id))}
+                    />
+                    <span>{r.displayName || r.id}</span>
+                  </label>
+                ))}
+              </div>
+            </Field>
+          )}
+          <div className="row end">
+            <button className="btn primary" disabled={make.busy}>
+              {make.busy && <Spinner />}
+              Make link
+            </button>
+          </div>
+        </form>
+      </Panel>
+      {g.mail && (
+        <Panel title="Invite by email" id="group-invite-email" desc="We email a link that lets one person join, for a week. It joins whoever signs in with it, and they can make an account here first if they need one.">
+          {mailed && <Notice kind="ok">Sent to {mailed}.</Notice>}
+          <ErrorNotice error={send.error} />
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              setMailed(undefined)
+              void send.run()
+            }}
+            className="stack"
+          >
+            <Field label="Email">
+              <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="friend@example.com" required />
+            </Field>
+            <Field label="Message" hint="Optional, in the email.">
+              <textarea rows={2} value={message} onChange={(e) => setMessage(e.target.value)} maxLength={1000} />
+            </Field>
+            <div className="row end">
+              <button className="btn primary" disabled={send.busy}>
+                {send.busy && <Spinner />}
+                Send invite
+              </button>
+            </div>
+          </form>
+        </Panel>
+      )}
+    </>
+  )
+}
+
+/** The email notices the member's roles get here, each on or off. */
+function Notices({ g }: { g: Group }) {
+  const [on, setOn] = useState(g.notices ?? {})
+  const set = useAction(async (kind: NoticeKind, value: boolean) => {
+    const r = await acall('vlpds.groups.setNotices', { body: { group: g.did, [kind]: value } })
+    setOn(r.notices)
+  })
+  return (
+    <Panel title="Email notices" id="group-notices" desc="At most one email an hour of each kind, to your confirmed address.">
+      <ErrorNotice error={set.error} />
+      <div className="stack" style={{ gap: 8 }}>
+        {NOTICE_KINDS.filter((n) => n.kind in on).map((n) => (
+          <label key={n.kind} className="check">
+            <input type="checkbox" checked={!!on[n.kind]} disabled={set.busy} onChange={(e) => void set.run(n.kind, e.target.checked)} />
+            <span>
+              {n.label}
+              <span className="small muted" style={{ display: 'block' }}>
+                {n.hint}
+              </span>
+            </span>
+          </label>
+        ))}
+      </div>
+    </Panel>
+  )
+}
+
+/** The group's moderation history as a file, for members who work the queue. */
+function ModerationExport({ g }: { g: Group }) {
+  const dl = useAction(async () => {
+    const r: Response = await acall('vlpds.groups.exportModeration', { params: { group: g.did }, raw: true })
+    saveBlob(await r.blob(), `moderation-${g.handle}.jsonl`)
+  })
+  return (
+    <Panel title="Moderation history" id="group-moderation-export" desc="Every report, appeal, status change, note, tag, label and ejection, oldest first, one JSON object a line.">
+      <ErrorNotice error={dl.error} />
+      <div className="row end">
+        <button type="button" className="btn" disabled={dl.busy} onClick={() => dl.run()}>
+          {dl.busy && <Spinner />}
+          Download
+        </button>
+      </div>
+    </Panel>
   )
 }
 

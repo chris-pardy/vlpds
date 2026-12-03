@@ -643,8 +643,9 @@ pub async fn request_join(app: &App, member: &str, input: &RequestJoinIn) -> XRe
         return Err(bad("JoinClosed", "The group is invite-only"));
     }
     let message = input.message.clone().filter(|m| !m.is_empty());
-    let made = match insert_request(app, group, member, message).await? {
-        Ok(r) | Err(r) => r,
+    let (made, new) = match insert_request(app, group, member, message).await? {
+        Ok(r) => (r, true),
+        Err(r) => (r, false),
     };
     // approved while this request was being made: the membership's
     // follow-up may have run before the row existed
@@ -652,6 +653,10 @@ pub async fn request_join(app: &App, member: &str, input: &RequestJoinIn) -> XRe
     if let Some(cid) = current_membership(&view, member).await? {
         delete_request(app, group, member).await?;
         return Ok(Joined::Admitted { uri, cid });
+    }
+    if new {
+        // mails the members who answer requests, if they want it
+        crate::xrpc::groups_links::notify_join_request(app, group, member).await;
     }
     Ok(Joined::Pending(made))
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appPasswordAccess, assigns, expiryIn, inviteKey, joinPolicyLabel, permissionLabel, roleName, sessionApp, splitPermissions, validRoleId, who } from '../src/lib/groups.ts'
+import { appPasswordAccess, assigns, expiryIn, inviteKey, joinPath, joinPolicyLabel, linkStateLabel, permissionLabel, roleName, safeNext, sessionApp, splitPermissions, usesLabel, validRoleId, who } from '../src/lib/groups.ts'
 
 const SETS = [
   { id: 'include:org.atgrp.authManageMembers', title: 'Group members', detail: 'Manage members.' },
@@ -53,4 +53,21 @@ test("a group app password is the member's roles, narrowed by its scopes", () =>
   assert.equal(appPasswordAccess({ privileged: false }), 'As far as the roles go')
   assert.equal(appPasswordAccess({ privileged: true, scopes: 'atproto repo:app.bsky.feed.like' }), 'Only 1 permission, within the roles, with DMs')
   assert.equal(appPasswordAccess({ privileged: false, scopes: 'atproto repo:a blob:*' }), 'Only 2 permissions, within the roles')
+})
+
+test('join links read as people see them', () => {
+  assert.equal(usesLabel({ uses: 0, maxUses: null }), 'used 0 times')
+  assert.equal(usesLabel({ uses: 1 }), 'used once')
+  assert.equal(usesLabel({ uses: 1, maxUses: 1 }), '1 of 1 used')
+  assert.equal(linkStateLabel('usedUp'), 'used up')
+  assert.equal(linkStateLabel('notFound'), 'no longer works')
+  assert.equal(joinPath('did:plc:g', 'abcd-efgh-ijkl-mnop'), '/groups/join/did%3Aplc%3Ag/abcd-efgh-ijkl-mnop')
+})
+
+test('after signing up from a join page, back to it and nowhere else', () => {
+  assert.equal(safeNext('/groups/join/did%3Aplc%3Ag/abcd'), '/groups/join/did%3Aplc%3Ag/abcd')
+  assert.equal(safeNext('/account/groups'), '/account/groups')
+  assert.equal(safeNext('/account'), '/account')
+  for (const bad of [null, undefined, '', 'https://evil.example', '//evil.example/groups/join/x', '/\\evil.example', '/admin', 'groups/join/x', '/accounts'])
+    assert.equal(safeNext(bad), undefined, String(bad))
 })

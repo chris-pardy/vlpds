@@ -12,6 +12,7 @@ import { Overview } from './Overview'
 import { Profile } from './Profile'
 import { Characters, listCharacters, serverRunsCharacters, switchTo } from './Characters'
 import { GroupPage, GroupsHome, serverRunsGroups } from './Groups'
+import { JoinLanding, NoticesOff } from './JoinPage'
 import { Identity } from './Identity'
 import { Security } from './Security'
 import { Collections, Records, RecordView } from './Repo'
@@ -52,6 +53,10 @@ export function AccountApp({ path }: { path: string }) {
   }, [p])
   if (p === ACCOUNT_CALLBACK_PATH) return <SpacesCallback />
   if (p === '/account/reset') return <PasswordReset />
+  // a group's join page and a notice email's turn-off page (--groups): open to anyone
+  const join = match('/groups/join/:group/:code', p)
+  if (join) return <JoinLanding group={join.group} code={join.code} signIn={<SignIn />} />
+  if (p === '/groups/notices') return <NoticesOff />
   if (p === '/account/signup' && !s) return <SignUp />
   if (!s) return <SignIn />
   return <SignedIn p={p} />

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react'
 import { BrandFooter, DomainAffix, ErrorNotice, Field, Notice, Spinner, Topbar } from '../../components/ui'
 import { domainOf } from '../../lib/domains'
+import { safeNext } from '../../lib/groups'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
 import { call, setSession, XrpcError } from '../../lib/xrpc'
@@ -30,6 +31,9 @@ function savePending(p: Pending | null) {
     // private mode: only this page's state
   }
 }
+
+/** Where a new account goes: back to the join page it came from (`?next=`), else its overview. */
+const afterSignUp = () => safeNext(new URLSearchParams(location.search).get('next')) ?? '/account'
 
 /** Account creation (com.atproto.server.createAccount; with
  * --require-email-confirmation, vlpds.account.startSignup and the mailed
@@ -74,7 +78,7 @@ export function SignUp() {
       const out = await call('com.atproto.server.createAccount', { body })
       markSignedIn()
       setSession(out)
-      navigate('/account', { replace: true })
+      navigate(afterSignUp(), { replace: true })
     } catch (err) {
       setError(err)
     } finally {
@@ -191,7 +195,7 @@ function CheckEmail({ pending, onChange, onBack }: { pending: Pending; onChange:
       onChange(null)
       markSignedIn()
       setSession(out)
-      navigate('/account', { replace: true })
+      navigate(afterSignUp(), { replace: true })
     } catch (err) {
       if (err instanceof XrpcError && err.error === 'ExpiredSignup') onChange(null)
       setError(err)
