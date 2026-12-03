@@ -79,14 +79,14 @@ async fn service_caller(app: &App, headers: &HeaderMap, lxm: &str) -> XResult<St
 }
 
 /// Who calls a person method.
-enum Caller {
+pub(super) enum Caller {
     /// The caller's DID, and the request to read the input from.
     Person(String, Request),
     /// `atproto-proxy` named another host: its answer.
     Passed(Response),
 }
 
-async fn caller(app: &Arc<App>, lxm: &str, req: Request) -> XResult<Caller> {
+pub(super) async fn caller(app: &Arc<App>, lxm: &str, req: Request) -> XResult<Caller> {
     let proxy = match req.headers().get("atproto-proxy") {
         None => None,
         Some(v) => {
@@ -109,7 +109,7 @@ async fn caller(app: &Arc<App>, lxm: &str, req: Request) -> XResult<Caller> {
 }
 
 /// A person method's caller and input, or the passed-on answer.
-async fn person<T: serde::de::DeserializeOwned>(
+pub(super) async fn person<T: serde::de::DeserializeOwned>(
     app: &Arc<App>,
     lxm: &str,
     req: Request,

@@ -55,6 +55,13 @@
 //! sV/{did}\0                       -> the group generation, u64 BE (`crate::space::repo::GroupGuard`)
 //! sJ/{group}\0r{member}            -> a pending join request (JSON: seq, createdAt, message?)
 //! sJ/{group}\0q{!seq u64 BE}       -> its member: the requests newest first (`seq` inverted)
+//! sY/{group}\0s{subject}            -> a moderation subject (JSON: seq, cid?, status, tags, reportCount, createdAt, updatedAt, updatedSeq)
+//! sY/{group}\0c{seq u64 BE}         -> its subject: the queue oldest first
+//! sY/{group}\0n{!seq u64 BE}        -> its subject: the queue newest first
+//! sY/{group}\0u{!updatedSeq u64 BE} -> its subject: the queue latest update first
+//! sY/{group}\0e{seq u64 BE}         -> a moderation event (JSON: seq, eventId, subject, owner, cid?, kind, actor, event, createdAt)
+//! sY/{group}\0h{subject}\0{seq}     -> empty: the subject's events
+//! sY/{group}\0o{owner}\0{seq}       -> empty: the events on the owner (a DID subject, or a record's author)
 //!
 //! `{reg id}` is [`registration_id`]. A writer is in `sW` or `sX`, never
 //! both. The newer families are ones a build before them never reads, so
@@ -235,9 +242,12 @@ pub const SPACE_GROUP_GEN_FAMILY: &[u8] = b"sV/";
 /// A group's pending join requests ([`group_join_request_key`],
 /// [`group_join_order_key`]): private host rows, never records.
 pub const SPACE_JOIN_FAMILY: &[u8] = b"sJ/";
+/// A group's moderation queue and history ([`group_mod_key`]): private
+/// host rows, never records (`crate::groups::moderation`).
+pub const SPACE_MOD_FAMILY: &[u8] = b"sY/";
 
 /// Every Spaces family: rows that must never reach a firehose frame.
-pub const SPACE_FAMILIES: [&[u8]; 18] = [
+pub const SPACE_FAMILIES: [&[u8]; 19] = [
     SPACE_HEAD_FAMILY,
     SPACE_RECORD_FAMILY,
     SPACE_OPLOG_FAMILY,
@@ -256,6 +266,7 @@ pub const SPACE_FAMILIES: [&[u8]; 18] = [
     SPACE_NOTICE_FAMILY,
     SPACE_GROUP_GEN_FAMILY,
     SPACE_JOIN_FAMILY,
+    SPACE_MOD_FAMILY,
 ];
 
 /// Why an account is listed under a space URI in `sL/`.
@@ -446,6 +457,16 @@ pub fn group_join_order_key(group: &str, seq: u64) -> Vec<u8> {
 /// `sJ/{group}\0q`: every [`group_join_order_key`] of `group`.
 pub fn group_join_order_prefix(group: &str) -> Vec<u8> {
     keyed(group, SPACE_JOIN_FAMILY, &[group.as_bytes(), b"\0q"])
+}
+
+/// `sY/{group}\0{tag}{parts..}`: one of `group`'s moderation rows, or with
+/// fewer parts a prefix of them (`crate::groups::moderation` builds each).
+/// In the group's slot, under the family's prefix for the group
+/// ([`space_did_prefix`]), so deleting the group sweeps them.
+pub fn group_mod_key(group: &str, tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+    let mut all: Vec<&[u8]> = vec![group.as_bytes(), b"\0", std::slice::from_ref(&tag)];
+    all.extend_from_slice(parts);
+    keyed(group, SPACE_MOD_FAMILY, &all)
 }
 
 /// The CID is in its string form, as in `b/`, so listBlobs pages in the

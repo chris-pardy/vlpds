@@ -438,6 +438,58 @@ fn space_join_request() -> Vec<u8> {
     pretty(&k)
 }
 
+const MOD_SUBJECT: &str =
+    "at:space/did:plc:fixture0000000000000000/com.example.forum/general/did:plc:joiner00000000000000000/com.example.thread/one";
+const MOD_CID: &str = "bafyreie5737gdxlw5i64vzichcalba3z2v5n6icifvx5xytvske7mr3hpm";
+
+fn mod_rows() -> (vlpds::groups::moderation::SubjectRow, vlpds::groups::moderation::EventRow) {
+    use vlpds::groups::moderation::{EventRow, Kind, Status, SubjectRow};
+    let subject = SubjectRow {
+        seq: 0x1234_5678,
+        cid: Some(MOD_CID.into()),
+        status: Status::Open,
+        tags: vec!["escalated".into()],
+        report_count: 2,
+        created_at: TIME.into(),
+        updated_at: TIME.into(),
+        updated_seq: 0x1234_5679,
+    };
+    let event = EventRow {
+        seq: 0x1234_5679,
+        event_id: "3jzfcijpj2z2a".into(),
+        subject: MOD_SUBJECT.into(),
+        owner: JOIN_MEMBER.into(),
+        cid: Some(MOD_CID.into()),
+        kind: Kind::Report,
+        actor: DID.into(),
+        event: serde_json::json!({"reasonType": "org.atgrp.mod.defs#reasonRude", "reason": "mean"}),
+        created_at: TIME.into(),
+    };
+    (subject, event)
+}
+
+/// A group's moderation rows (`sY`): a subject, its places in the queue's
+/// three orders, an event and its two index entries.
+fn space_mod() -> Vec<u8> {
+    use vlpds::groups::moderation::{self as m, Order};
+    let (subject, event) = mod_rows();
+    let k: BTreeMap<&str, String> = [
+        ("subject sY/ s", hex::encode(m::subject_key(DID, MOD_SUBJECT))),
+        ("subject row", hex::encode(subject.encode())),
+        ("oldest sY/ c", hex::encode(m::queue_key(DID, Order::Oldest, 0x1234_5678))),
+        ("newest sY/ n", hex::encode(m::queue_key(DID, Order::Newest, 0x1234_5678))),
+        ("updated sY/ u", hex::encode(m::queue_key(DID, Order::Updated, 0x1234_5679))),
+        ("queue row", hex::encode(MOD_SUBJECT)),
+        ("event sY/ e", hex::encode(m::event_key(DID, 0x1234_5679))),
+        ("event row", hex::encode(event.encode())),
+        ("by subject sY/ h", hex::encode(m::subject_event_key(DID, MOD_SUBJECT, 0x1234_5679))),
+        ("by owner sY/ o", hex::encode(m::owner_event_key(DID, JOIN_MEMBER, 0x1234_5679))),
+    ]
+    .into_iter()
+    .collect();
+    pretty(&k)
+}
+
 /// A space blob ref (`sb`, its rev) and its CID-major twin (`sc`).
 fn space_blob_refs() -> Vec<u8> {
     let sid = vlpds::state::space_id(SPACE);
@@ -690,6 +742,7 @@ fn written() -> Vec<(&'static str, Vec<u8>)> {
         ("state/space_removed.json", space_removed()),
         ("state/space_group_gen.json", space_group_gen()),
         ("state/space_join_request.json", space_join_request()),
+        ("state/space_mod.json", space_mod()),
         ("state/space_blob_refs.json", space_blob_refs()),
         ("state/space_list.json", space_list()),
         ("control/node_lease.json", compact(&lease())),
@@ -1224,6 +1277,32 @@ async fn check(level: u32, name: &str, b: &[u8]) {
             let decoded = vlpds::groups::join::RequestRow::decode(&row).unwrap();
             assert!(decoded.seq == 0x1234_5678 && decoded.encode() == row);
             assert!(hex::decode(&k["order row"]).unwrap() == JOIN_MEMBER.as_bytes());
+        }
+        "state/space_mod.json" => {
+            use vlpds::groups::moderation::{self as m, EventRow, Order, SubjectRow};
+            let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();
+            assert!(pretty(&k) == b);
+            let keys = ["subject sY/ s", "oldest sY/ c", "newest sY/ n", "updated sY/ u", "event sY/ e"];
+            for name in keys.iter().chain(&["by subject sY/ h", "by owner sY/ o"]) {
+                let key = hex::decode(&k[*name]).unwrap();
+                assert_eq!(vlsync_store::keys::key_slot(&key), Some(vlsync_store::slots::slot_of(DID)));
+                assert!(vlpds::state::is_space_key(&key));
+            }
+            assert!(m::subject_key(DID, MOD_SUBJECT) == hex::decode(&k["subject sY/ s"]).unwrap());
+            assert!(m::queue_key(DID, Order::Oldest, 0x1234_5678) == hex::decode(&k["oldest sY/ c"]).unwrap());
+            assert!(m::queue_key(DID, Order::Newest, 0x1234_5678) == hex::decode(&k["newest sY/ n"]).unwrap());
+            assert!(m::queue_key(DID, Order::Updated, 0x1234_5679) == hex::decode(&k["updated sY/ u"]).unwrap());
+            assert!(m::event_key(DID, 0x1234_5679) == hex::decode(&k["event sY/ e"]).unwrap());
+            let h = m::subject_event_key(DID, MOD_SUBJECT, 0x1234_5679);
+            assert!(h == hex::decode(&k["by subject sY/ h"]).unwrap());
+            assert!(m::owner_event_key(DID, JOIN_MEMBER, 0x1234_5679) == hex::decode(&k["by owner sY/ o"]).unwrap());
+            assert!(hex::decode(&k["queue row"]).unwrap() == MOD_SUBJECT.as_bytes());
+            let row = hex::decode(&k["subject row"]).unwrap();
+            let subject = SubjectRow::decode(&row).unwrap();
+            assert!(subject == mod_rows().0 && subject.encode() == row);
+            let row = hex::decode(&k["event row"]).unwrap();
+            let event = EventRow::decode(&row).unwrap();
+            assert!(event == mod_rows().1 && event.encode() == row);
         }
         "state/space_blob_refs.json" => {
             let k: BTreeMap<String, String> = serde_json::from_slice(b).unwrap();

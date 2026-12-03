@@ -538,6 +538,7 @@ pub async fn admit(app: &App, group: &str, did: &str, roles: Option<Vec<String>>
     })
     .await?;
     follow_up(app, group, &effects).await;
+    super::moderation::record_effects(app, group, None, &effects).await;
     Ok((membership_uri(group, did), cid))
 }
 
@@ -628,6 +629,7 @@ pub async fn request_join(app: &App, member: &str, input: &RequestJoinIn) -> XRe
         Step::Member(cid) => return Ok(Joined::Admitted { uri, cid }),
         Step::Wrote(cid, effects) => {
             follow_up(app, group, &effects).await;
+            super::moderation::record_effects(app, group, None, &effects).await;
             return Ok(Joined::Admitted { uri, cid });
         }
         Step::Queue(policy) => policy,
@@ -680,6 +682,8 @@ pub async fn leave_group(app: &App, member: &str, group: &str) -> XResult<()> {
     })
     .await?;
     follow_up(app, group, &effects).await;
+    // by the host: leaving is no ejection
+    super::moderation::record_effects(app, group, None, &effects).await;
     Ok(())
 }
 
