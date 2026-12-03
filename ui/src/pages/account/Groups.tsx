@@ -3,21 +3,27 @@ import { Confirm, CopyText, DomainAffix, Empty, ErrorNotice, Field, Loading, Not
 import { domainOf } from '../../lib/domains'
 import { fmtTime, short } from '../../lib/format'
 import {
+  appealable,
   appPasswordAccess,
   assigns,
+  eventText,
   expiryIn,
   inviteKey,
   JOIN_POLICIES,
   joinPolicyLabel,
   linkStateLabel,
   NOTICE_KINDS,
+  parseTags,
   permissionLabel,
+  remoteStatusLabel,
   roleName,
   sessionApp,
   splitPermissions,
+  subjectLabel,
   usesLabel,
   validRoleId,
   who,
+  type BlockedGroup,
   type Group,
   type GroupAppPassword,
   type GroupSession,
@@ -27,17 +33,21 @@ import {
   type JoinPolicy,
   type JoinRequest,
   type Member,
+  type ModEvent,
+  type ModSubject,
   type MyGroup,
   type PermissionSet,
   type Role,
 } from '../../lib/groups'
 import { useAction, useLoad } from '../../lib/hooks'
 import { Link, navigate } from '../../lib/router'
-import { acall, call } from '../../lib/xrpc'
+import { acall, call, XrpcError } from '../../lib/xrpc'
 
-// Atmosphere Groups (--groups): the groups the active account belongs to on this server, its
-// invites, and each group's page, where members run the group as far as their roles allow.
-// Every change is made by the server as the signed-in member, never with more than their roles.
+// Atmosphere Groups (--groups): the groups the active account belongs to, on this server and on
+// others, its invites, and each group's page. Members run a group hosted here as far as their
+// roles allow; a group elsewhere is run at its own server, and here they join, leave, read what
+// its moderators decided about them and appeal. Every change is made by the server as the
+// signed-in member, never with more than their roles.
 
 const base = '/account/groups'
 const groupPath = (did: string) => `${base}/${encodeURIComponent(did)}`
@@ -83,7 +93,7 @@ export function GroupsHome() {
     <>
       <PageHead
         title="Groups"
-        desc={`Groups you belong to on ${location.hostname}. A group is an account of its own, with no password: its members run it, each as far as their roles allow.`}
+        desc={`Groups you belong to, on ${location.hostname} and on other servers. A group is an account of its own, with no password: its members run it, each as far as their roles allow.`}
       />
       <Inbox />
       <Panel title="Your groups" id="groups" flush={groups.length > 0}>
@@ -112,8 +122,9 @@ export function GroupsHome() {
                       </Link>
                       <div className="small muted">
                         @{g.handle}
-                        {!g.public && ' · private'}
+                        {g.remote ? ' · on another server' : !g.public && ' · private'}
                       </div>
+                      {remoteStatusLabel(g) && <div className="small">{remoteStatusLabel(g)}</div>}
                     </td>
                     <td>
                       <RolePills ids={g.roles} />
@@ -130,7 +141,10 @@ export function GroupsHome() {
             </table>
           </div>
         )}
-        <p className="small muted panel-foot">Only groups hosted on {location.hostname} are listed. Groups on other servers aren't shown here yet.</p>
+        <p className="small muted panel-foot">
+          Groups on other servers are listed from what they show you there, and are run there: here you can leave them, see their moderators' decisions about
+          you, and appeal.
+        </p>
       </Panel>
       <FindGroup />
       <NewGroup onMade={(did) => navigate(groupPath(did))} />
@@ -138,9 +152,13 @@ export function GroupsHome() {
   )
 }
 
-/** Invites to the active account from groups here, and its inbox, where groups elsewhere deliver theirs. */
+/**
+ * Invites to the active account from groups here, and its inbox, where groups elsewhere deliver
+ * theirs. An invite can be ignored (hidden here) or its group blocked (no more invites from it).
+ */
 function Inbox() {
-  const d = useLoad<{ inbox: { space: string; exists: boolean }; invites: Invite[] }>(() => acall('vlpds.groups.listMyInvites'), [])
+  const d = useLoad<{ inbox: { space: string; exists: boolean }; invites: Invite[]; blocked?: BlockedGroup[] }>(() => acall('vlpds.groups.listMyInvites'), [])
+  const [blocking, setBlocking] = useState<Invite>()
   const make = useAction(async () => {
     await acall('vlpds.groups.createInbox', { body: {} })
     d.reload()
@@ -149,12 +167,27 @@ function Inbox() {
     await acall('vlpds.groups.join', { body: { group: i.group!.did, invite: i.uri } })
     navigate(groupPath(i.group!.did))
   })
+  const ignore = useAction(async (i: Invite) => {
+    await acall('vlpds.groups.ignoreInvite', { body: { uri: i.uri } })
+    d.reload()
+  })
+  const block = useAction(async (group: string) => {
+    await acall('vlpds.groups.blockGroup', { body: { group } })
+    setBlocking(undefined)
+    d.reload()
+  })
+  const unblock = useAction(async (group: string) => {
+    await acall('vlpds.groups.unblockGroup', { body: { group } })
+    d.reload()
+  })
   const invites = d.data?.invites ?? []
+  const blocked = d.data?.blocked ?? []
   if (!d.data) return d.error ? <ErrorNotice error={d.error} /> : null
-  if (invites.length === 0 && d.data.inbox.exists) return null
+  if (invites.length === 0 && blocked.length === 0 && d.data.inbox.exists) return null
+  const busy = accept.busy || ignore.busy || block.busy
   return (
     <Panel title="Invites" id="group-invites" flush={invites.length > 0} desc={invites.length > 0 ? `${invites.length} waiting` : undefined}>
-      <ErrorNotice error={accept.error || make.error} />
+      <ErrorNotice error={accept.error || make.error || ignore.error || unblock.error} />
       {invites.length > 0 && (
         <div className="table-wrap">
           <table className="data">
@@ -172,7 +205,10 @@ function Inbox() {
                     <Link to={groupPath(i.group!.did)}>
                       <b>{i.group!.displayName}</b>
                     </Link>
-                    <div className="small muted">@{i.group!.handle}</div>
+                    <div className="small muted">
+                      @{i.group!.handle}
+                      {i.group!.remote && ' · on another server'}
+                    </div>
                     {i.message && <div className="small">“{i.message}”</div>}
                   </td>
                   <td className="hide-sm nowrap">
@@ -180,10 +216,18 @@ function Inbox() {
                     {i.expiresAt && <div className="small muted">until {fmtTime(i.expiresAt)}</div>}
                   </td>
                   <td className="num">
-                    <button type="button" className="btn sm primary" disabled={accept.busy} onClick={() => accept.run(i)}>
-                      {accept.busy && <Spinner />}
-                      Accept
-                    </button>
+                    <span className="row end" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <button type="button" className="btn sm primary" disabled={busy} onClick={() => accept.run(i)}>
+                        {accept.busy && <Spinner />}
+                        Accept
+                      </button>
+                      <button type="button" className="btn sm" disabled={busy} onClick={() => ignore.run(i)} title="Hide this invite">
+                        Ignore
+                      </button>
+                      <button type="button" className="btn sm danger" disabled={busy} onClick={() => setBlocking(i)} title="No more invites from this group">
+                        Block
+                      </button>
+                    </span>
                   </td>
                 </tr>
               ))}
@@ -191,8 +235,26 @@ function Inbox() {
           </table>
         </div>
       )}
+      {blocked.length > 0 && (
+        <div className="panel-foot">
+          <p className="small muted">Blocked: these groups can't invite you.</p>
+          <ul className="plain stack">
+            {blocked.map((b) => (
+              <li key={b.did} className="row" style={{ justifyContent: 'space-between' }}>
+                <span className="break">
+                  <b>{b.handle ? `@${b.handle}` : short(b.did, 16)}</b>
+                  {b.blockedAt && <span className="small muted"> since {fmtTime(b.blockedAt)}</span>}
+                </span>
+                <button type="button" className="btn sm" disabled={unblock.busy} onClick={() => unblock.run(b.did)}>
+                  Unblock
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       {!d.data.inbox.exists && (
-        <div className={invites.length > 0 ? 'panel-foot' : undefined}>
+        <div className={invites.length > 0 || blocked.length > 0 ? 'panel-foot' : undefined}>
           <p className="small">
             You have no inbox for group invites yet. Groups on this server can invite you without one, but groups on other servers deliver their invites to
             your inbox: a space only you read, where any group can leave an invite and read back only its own.
@@ -205,6 +267,19 @@ function Inbox() {
           </div>
         </div>
       )}
+      <Confirm
+        open={!!blocking}
+        title="Block this group?"
+        action="Block"
+        danger
+        busy={block.busy}
+        onConfirm={() => blocking && block.run(blocking.group!.did)}
+        onClose={() => setBlocking(undefined)}
+      >
+        <ErrorNotice error={block.error} />
+        {blocking?.group?.displayName ?? 'The group'} can't invite you again until you unblock it, and its invites waiting here go away. You can still
+        find it and ask to join.
+      </Confirm>
     </Panel>
   )
 }
@@ -331,8 +406,18 @@ function NewGroup({ onMade }: { onMade: (did: string) => void }) {
 
 // ---------------------------------------------------------------- one group
 
+/** A group hosted here, else as the member sees one on another server. */
+async function loadGroup(did: string): Promise<Group> {
+  try {
+    return await acall('vlpds.groups.getGroup', { params: { group: did } })
+  } catch (e) {
+    if (e instanceof XrpcError && e.error === 'GroupNotFound') return await acall('vlpds.groups.getRemoteGroup', { params: { group: did } })
+    throw e
+  }
+}
+
 export function GroupPage({ did }: { did: string }) {
-  const g = useLoad<Group>(() => acall('vlpds.groups.getGroup', { params: { group: did } }), [did])
+  const g = useLoad<Group>(() => loadGroup(did), [did])
   const head = (title: string, desc?: string) => <PageHead title={title} desc={desc} crumbs={[{ to: base, label: 'Groups' }]} />
   if (!g.data)
     return (
@@ -342,7 +427,13 @@ export function GroupPage({ did }: { did: string }) {
       </>
     )
   const d = g.data
-  const desc = [`@${d.handle}`, d.public ? 'public' : 'private', d.joinPolicy && joinPolicyLabel(d.joinPolicy).toLowerCase()].filter(Boolean).join(' · ')
+  const desc = [
+    `@${d.handle}`,
+    d.remote ? 'on another server' : d.public ? 'public' : 'private',
+    d.joinPolicy && joinPolicyLabel(d.joinPolicy).toLowerCase(),
+  ]
+    .filter(Boolean)
+    .join(' · ')
   return (
     <>
       {head(d.displayName ?? `@${d.handle}`, desc)}
@@ -352,13 +443,22 @@ export function GroupPage({ did }: { did: string }) {
           <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{d.description}</p>
         </Panel>
       )}
+      {d.remote && (
+        <Notice>
+          This group is hosted on another server, and is run there: its members, roles and settings are managed with an app signed in to it. Here you can join
+          or leave it, and see and appeal what its moderators decided about you.
+        </Notice>
+      )}
+      {d.blocked && <Notice kind="warn">You've blocked this group's invites. Unblock it under Invites on the Groups page.</Notice>}
       {d.member ? <You g={d} /> : <Join g={d} reload={g.reload} />}
+      {(d.member || d.remote) && <SelfHistory g={d} />}
       {d.members && <Members g={d} reload={g.reload} />}
       {d.can.requests && <Requests g={d} reload={g.reload} />}
       {d.can.invite && <Invites g={d} />}
       {d.member && <Apps g={d} />}
       {d.can.invite && <JoinLinks g={d} />}
       {d.notices && Object.keys(d.notices).length > 0 && <Notices g={d} />}
+      {d.can.moderate && <ModerationQueue g={d} />}
       {d.can.moderate && <ModerationExport g={d} />}
       {d.roles && <Roles g={d} reload={g.reload} />}
       {(d.can.about || d.can.config) && <Settings g={d} reload={g.reload} />}
@@ -433,7 +533,12 @@ function Join({ g, reload }: { g: Group; reload: () => void }) {
 function You({ g }: { g: Group }) {
   const [open, setOpen] = useState(false)
   const leave = useAction(async () => {
-    await acall('vlpds.groups.leave', { body: { group: g.did } })
+    try {
+      await acall('vlpds.groups.leave', { body: { group: g.did } })
+    } catch (e) {
+      // already out (put out, or left from another app): what's left here is cleared all the same
+      if (!(e instanceof XrpcError && e.error === 'NotAMember')) throw e
+    }
     setOpen(false)
     navigate(base)
   })
@@ -454,7 +559,8 @@ function You({ g }: { g: Group }) {
       </div>
       <Confirm open={open} title="Leave this group?" action="Leave" danger busy={leave.busy} onConfirm={() => leave.run()} onClose={() => setOpen(false)}>
         <ErrorNotice error={leave.error} />
-        You'll lose your roles in {g.displayName ?? `@${g.handle}`}, and apps signed in to the group for you stop working. Joining again{' '}
+        You'll lose your roles in {g.displayName ?? `@${g.handle}`}
+        {g.remote ? '' : ', and apps signed in to the group for you stop working'}. Joining again{' '}
         {g.joinPolicy === 'open' ? 'is open to anyone' : g.joinPolicy === 'invite' ? 'takes a new invite' : 'takes a new request'}.
       </Confirm>
     </Panel>
@@ -1157,6 +1263,208 @@ function Notices({ g }: { g: Group }) {
         ))}
       </div>
     </Panel>
+  )
+}
+
+/** What the group's moderators decided about the signed-in account and its records, with appeals. */
+function SelfHistory({ g }: { g: Group }) {
+  const h = useLoad<{ events: ModEvent[] }>(() => acall('vlpds.groups.querySelfHistory', { params: { group: g.did, limit: 50 } }), [g.did])
+  const [subject, setSubject] = useState<string>()
+  const [note, setNote] = useState('')
+  const [sent, setSent] = useState(false)
+  const appeal = useAction(async () => {
+    await acall('vlpds.groups.submitAppeal', { body: { group: g.did, subject, note: note.trim() || undefined } })
+    setSubject(undefined)
+    setNote('')
+    setSent(true)
+    h.reload()
+  })
+  const events = h.data?.events ?? []
+  // nothing to say: no panel (a group that can't be asked shows its error)
+  if (!h.error && events.length === 0) return null
+  const subjects = appealable(events)
+  return (
+    <Panel title="Moderation about you" id="group-self-history" desc="What the group's moderators decided about your account and your posts in it. Who decided isn't shown.">
+      <ErrorNotice error={h.error} />
+      {sent && <Notice kind="ok">Your appeal is in. The group's moderators will see it.</Notice>}
+      {events.length > 0 && (
+        <ul className="plain stack">
+          {events.map((e) => (
+            <li key={e.eventId}>
+              <b>{eventText(e)}</b>
+              <span className="small muted">
+                {' '}
+                · {e.subject.startsWith('did:') ? 'your account' : 'your record'} · {fmtTime(e.createdAt)}
+              </span>
+              {!e.subject.startsWith('did:') && <div className="mono small muted break">{e.subject}</div>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {subjects.length > 0 && (
+        <div className="row end" style={{ marginTop: 10 }}>
+          <button type="button" className="btn" onClick={() => setSubject(subjects[0])}>
+            Appeal
+          </button>
+        </div>
+      )}
+      <Confirm open={!!subject} title="Appeal a decision" action="Send appeal" busy={appeal.busy} onConfirm={() => appeal.run()} onClose={() => setSubject(undefined)}>
+        <ErrorNotice error={appeal.error} />
+        {subjects.length > 1 && (
+          <Field label="About">
+            <select value={subject} onChange={(e) => setSubject(e.target.value)}>
+              {subjects.map((s) => (
+                <option key={s} value={s}>
+                  {s.startsWith('did:') ? 'Your account' : s}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        <Field label="Why it should be looked at again" hint="Optional. The moderators see it.">
+          <textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} />
+        </Field>
+      </Confirm>
+    </Panel>
+  )
+}
+
+/** The group's moderation queue, for members whose roles work it: subjects, their history, and resolving, notes and tags. */
+function ModerationQueue({ g }: { g: Group }) {
+  const [status, setStatus] = useState<'open' | 'resolved' | ''>('open')
+  const q = useLoad<{ subjects: ModSubject[]; cursor?: string }>(
+    () => acall('vlpds.groups.querySubjects', { params: { group: g.did, status: status || undefined, limit: 50 } }),
+    [g.did, status],
+  )
+  const [picked, setPicked] = useState<ModSubject>()
+  const subjects = q.data?.subjects ?? []
+  return (
+    <Panel
+      title="Moderation queue"
+      id="group-moderation"
+      flush={subjects.length > 0}
+      desc="Accounts and records reported in the group, and what was done about them."
+      actions={
+        <select value={status} onChange={(e) => setStatus(e.target.value as typeof status)} aria-label="Show">
+          <option value="open">Open</option>
+          <option value="resolved">Resolved</option>
+          <option value="">All</option>
+        </select>
+      }
+    >
+      <ErrorNotice error={q.error} />
+      {q.loading && !q.data ? (
+        <Loading />
+      ) : subjects.length === 0 ? (
+        <Empty title={status === 'open' ? 'Nothing open' : 'Nothing here'}>{status === 'open' ? 'No reports are waiting.' : undefined}</Empty>
+      ) : (
+        <div className="table-wrap">
+          <table className="data">
+            <thead>
+              <tr>
+                <th>Subject</th>
+                <th className="hide-sm">Reports</th>
+                <th className="hide-sm">Updated</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {subjects.map((s) => (
+                <tr key={s.subject}>
+                  <td className="break">
+                    <b>{subjectLabel(s)}</b>
+                    <div className="small muted">
+                      {s.status}
+                      {s.tags.length > 0 && ` · ${s.tags.join(', ')}`}
+                    </div>
+                  </td>
+                  <td className="hide-sm num">{s.reportCount}</td>
+                  <td className="hide-sm nowrap">{fmtTime(s.updatedAt)}</td>
+                  <td className="num">
+                    <button type="button" className="btn sm" onClick={() => setPicked(s)}>
+                      Open
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {picked && (
+        <SubjectDetail
+          g={g}
+          s={picked}
+          onDone={(changed) => {
+            setPicked(undefined)
+            if (changed) q.reload()
+          }}
+        />
+      )}
+    </Panel>
+  )
+}
+
+function SubjectDetail({ g, s, onDone }: { g: Group; s: ModSubject; onDone: (changed: boolean) => void }) {
+  const h = useLoad<{ events: ModEvent[] }>(() => acall('vlpds.groups.querySubjectHistory', { params: { group: g.did, subject: s.subject, limit: 50 } }), [g.did, s.subject])
+  const [note, setNote] = useState('')
+  const [tags, setTags] = useState(s.tags.join(', '))
+  const parsed = parseTags(tags)
+  const update = useAction(async (next?: 'open' | 'resolved') => {
+    const add = parsed.tags.filter((t) => !s.tags.includes(t))
+    const remove = s.tags.filter((t) => !parsed.tags.includes(t))
+    await acall('vlpds.groups.updateSubject', {
+      body: {
+        group: g.did,
+        subject: s.subject,
+        cid: s.cid,
+        status: next,
+        note: note.trim() || undefined,
+        addTags: add.length ? add : undefined,
+        removeTags: remove.length ? remove : undefined,
+      },
+    })
+    onDone(true)
+  })
+  const flip = s.status === 'open' ? 'resolved' : 'open'
+  return (
+    <Confirm
+      open
+      title={subjectLabel(s)}
+      action={s.status === 'open' ? 'Resolve' : 'Reopen'}
+      busy={update.busy}
+      onConfirm={() => update.run(flip)}
+      onClose={() => onDone(false)}
+    >
+      <ErrorNotice error={update.error || h.error} />
+      {!s.subject.startsWith('did:') && <div className="mono small muted break">{s.subject}</div>}
+      {h.loading && !h.data ? (
+        <Loading />
+      ) : (
+        <ul className="plain stack" style={{ maxHeight: 240, overflow: 'auto' }}>
+          {(h.data?.events ?? []).map((e) => (
+            <li key={e.eventId}>
+              {eventText(e)}
+              <span className="small muted">
+                {' '}
+                · {e.createdByHandle ? `@${e.createdByHandle}` : e.createdBy ? short(e.createdBy, 12) : ''} · {fmtTime(e.createdAt)}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Field label="Note" hint="For the moderators only; the subject never sees it.">
+        <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} maxLength={2000} />
+      </Field>
+      <Field label="Tags" hint={parsed.bad.length ? `Not a tag (lowercase letters and dashes): ${parsed.bad.join(', ')}` : 'Lowercase letters and dashes, comma separated.'}>
+        <input type="text" value={tags} onChange={(e) => setTags(e.target.value)} autoCapitalize="none" spellCheck={false} />
+      </Field>
+      <div className="row end">
+        <button type="button" className="btn" disabled={update.busy || parsed.bad.length > 0} onClick={() => update.run(undefined)}>
+          Save note and tags
+        </button>
+      </div>
+    </Confirm>
   )
 }
 

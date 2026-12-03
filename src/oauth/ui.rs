@@ -1250,12 +1250,23 @@ pub fn consent(
     let withheld = match group.filter(|g| !g.withheld.is_empty()) {
         Some(g) => {
             let mut w = String::from(
-                "<p class=\"lead\">Not granted: your roles in the group don't hold all of</p><ul class=\"raw\">",
+                "<p class=\"lead\">Not granted, as your roles in the group don't allow it:</p><ul class=\"rows\">",
             );
+            for r in g.withheld_rows {
+                let what = match r.summary.is_empty() {
+                    true => e(&r.label),
+                    false => format!("<b>{}</b>: {}", e(&r.label), e(&r.summary)),
+                };
+                w.push_str(&format!("<li class=\"ig\">{what}</li>"));
+            }
+            w.push_str(&format!(
+                "</ul><details class=\"raw\"><summary>Scopes not granted ({})</summary><ul class=\"raw\">",
+                g.withheld.len()
+            ));
             for s in g.withheld {
                 w.push_str(&format!("<li class=\"ig\">{}</li>", e(s)));
             }
-            w.push_str("</ul>");
+            w.push_str("</ul></details>");
             w
         }
         None => String::new(),
@@ -1297,6 +1308,8 @@ pub fn consent(
 pub struct GroupConsent<'a> {
     pub member_handle: &'a str,
     pub withheld: &'a [String],
+    /// `withheld` as consent rows, for plain words.
+    pub withheld_rows: &'a [Row],
 }
 
 /// `prompt=create` with `--groups`, for a request that asks to act as a
@@ -1489,7 +1502,11 @@ pub(crate) mod tests {
             key: None,
             collections: ["post", "comment", "vote"].map(|c| format!("dev.example.boards.{c}")).to_vec(),
         };
-        SpaceNames { decls: [("dev.example.boards.board".to_string(), decl)].into(), handles: Default::default() }
+        SpaceNames {
+            decls: [("dev.example.boards.board".to_string(), decl)].into(),
+            handles: Default::default(),
+            acting_for: None,
+        }
     }
 
     fn boards_set(title: &str, detail: &str) -> Vec<(IncludeScope, Result<J, String>)> {

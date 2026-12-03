@@ -391,6 +391,55 @@ fn the_rows_serialize_for_the_account_page() {
     assert!(j[3].get("grants").is_none());
 }
 
+/// Atmosphere Groups' sets, from the bundled lexicons (`--groups`).
+fn group_rows(scope: &str, acting_for: Option<&str>) -> Vec<Row> {
+    let mut names = SpaceNames { acting_for: acting_for.map(str::to_string), ..Default::default() };
+    for t in ["org.atgrp.meta", "org.atgrp.members", "org.atgrp.inbox"] {
+        let doc = crate::lexicon::bundled(t).unwrap();
+        names.decls.insert(t.into(), crate::lexicon::space_declaration(t, doc).unwrap());
+    }
+    let sets: Vec<(IncludeScope, Result<J, String>)> = scope
+        .split(' ')
+        .filter_map(IncludeScope::parse)
+        .map(|i| {
+            let d = crate::lexicon::bundled(&i.nsid).unwrap()["defs"]["main"].clone();
+            (i, Ok(d))
+        })
+        .collect();
+    rows(&Request { scope, sets: &sets, client_id: "https://app.example/c.json", loopback: false, names: Some(&names) })
+}
+
+#[test]
+fn a_persons_group_set_in_plain_words() {
+    let rows = group_rows("atproto include:org.atgrp.authParticipate", None);
+    let r = row(&rows, "Groups");
+    let text: Vec<&str> = r.lines.iter().map(|l| l.objects.as_str()).collect();
+    assert!(text.contains(&"Requests to join groups"), "{text:?}");
+    assert!(text.contains(&"Groups"), "leaving: {text:?}");
+    assert!(
+        text.iter()
+            .any(|t| t.starts_with("Group members spaces") && t.contains("your confirmation that you're a member")),
+        "{text:?}"
+    );
+    assert!(text.iter().any(|t| t.starts_with("Group invites spaces on your account")), "{text:?}");
+    // the NSIDs stay in the code, for the raw view
+    assert!(r.lines.iter().any(|l| l.code.contains("org.atgrp.requestJoin")));
+    assert!(!r.summary.contains("org.atgrp."), "{}", r.summary);
+}
+
+#[test]
+fn a_groups_session_names_the_group_as_the_spaces_owner() {
+    let rows = group_rows("atproto include:org.atgrp.authManageAdmin", Some("garden.example.com"));
+    let r = row(&rows, "Groups");
+    assert!(r.summary.contains("Group info spaces on the group @garden.example.com"), "{}", r.summary);
+    assert!(r.summary.contains("the group's profile, the group's settings and labels"), "{}", r.summary);
+    assert!(r.summary.contains("rules, the group's labeler, roles, memberships and labels"), "{}", r.summary);
+    assert!(!r.summary.contains("your account"), "{}", r.summary);
+    let calls: Vec<(&str, &str)> = r.lines.iter().map(|l| (l.verb.as_str(), l.objects.as_str())).collect();
+    assert!(calls.contains(&("Read and deny · to any service", "Requests to join the group")), "{calls:?}");
+    assert!(calls.contains(&("Read and change · to any service", "The group's moderation queue")), "{calls:?}");
+}
+
 /// `VLPDS_ROLLUP_DUMP=<dir>` writes each fixture's consent page (for
 /// `npm run consent-shots`) and their rows as listSessions would return
 /// them (`oauth-sessions.json`, ui/dev/mock.mjs's).

@@ -272,7 +272,8 @@ An invite admits its recipient under any policy. Admitting writes the
 person's `org.atgrp.membership` in the members space with the group's
 default roles (the `member` role of a new group), as the host, checked like
 any membership change. The person's own `org.atgrp.confirmation` is theirs
-to write.
+to write. For an account on this server, this server writes it, wherever
+the group is (see [Members here, groups anywhere](#members-here-groups-anywhere)).
 
 People call these methods as themselves, from any PDS:
 
@@ -465,24 +466,32 @@ With `--groups`, the account page (`/account`) has a **Groups** screen for
 the account it's working as (the signed-in account, or one of its
 [characters](controlled-accounts.md)):
 
-- **Your groups.** The groups hosted on this server that the account
-  belongs to, with its roles in each. Groups hosted on other servers aren't
-  listed yet.
-- **Invites.** Invites from groups hosted here, each with an **Accept**
-  button, which is `requestJoin` with the invite. If the account has no
-  inbox yet, the screen offers to make one (the `org.atgrp.inbox/self`
-  memberspace with `publicWrite`, as above): groups here can invite without
-  it, groups elsewhere can't.
+- **Your groups.** The groups the account belongs to, with its roles in
+  each: those hosted here, and those hosted elsewhere that it holds a
+  confirmation for or asked to join. A group elsewhere shows where the
+  account stands (*Asked to join*, *No longer a member*, or that its
+  server can't be reached).
+- **Invites.** Invites from groups here and from groups elsewhere (read
+  from the account's inbox), each with **Accept** (`requestJoin` with the
+  invite), **Ignore** (hides that invite here) and **Block** (no more
+  invites from the group), and the blocked groups with **Unblock**. If the
+  account has no inbox yet, the screen offers to make one (the
+  `org.atgrp.inbox/self` memberspace with `publicWrite`, as above): groups
+  here can invite without it, groups elsewhere can't. The sign-up form
+  offers it too (*Receive group invites*).
 - **Find a group** by handle or DID, and **New group**: a handle, display
   name, description, join policy, and whether the group is public. The
   account is its founder and first admin, as with `prompt=create`, and the
   form is rate-limited as sign-ups are.
 - **A group's page.** Someone outside the group can join it, ask to, accept
   an invite or withdraw a request. A member sees their roles, the members
-  and the roles, and can leave. What else shows depends on what their roles
+  and the roles, and can leave. A member also sees what the group's
+  moderators decided about them, and can appeal it. A group hosted elsewhere
+  has a page too, with only these: it is run at its own server. What else shows depends on what their roles
   hold: changing members' roles and removing members, answering join
   requests, inviting by handle or DID and revoking invites, join links and
-  invites by email, email notices, downloading the moderation history, creating,
+  invites by email, email notices, the moderation queue and downloading its
+  history, creating,
   editing and deleting roles (display name, description, permissions picked
   from the `org.atgrp.*` permission sets, which roles it can assign, and
   whether new members get it), and editing the group's name, description
@@ -492,6 +501,11 @@ the account it's working as (the signed-in account, or one of its
   for a member who manages the group), with a sign-out button each; the
   group's app passwords the same way; and a form to make an app password,
   which shows the password once.
+
+People are shown by handle: an account here by its own, an account on another
+server by the handle its DID document claims, once that handle resolves back
+to the same DID (atproto's two-way check; looked up a few at a time, kept ten
+minutes). Without a verified handle, the page shows the DID.
 
 The page is a session of the member, never of the group. Each change is
 made by the server as that member, through the same checks as a group
@@ -504,7 +518,7 @@ App passwords and OAuth tokens from other apps can't use them.
 
 | Method | What it does |
 |---|---|
-| `listMyGroups` | the account's groups here, with its roles and whether it can manage each |
+| `listMyGroups` | the account's groups, with its roles and whether it can manage each; one hosted elsewhere has `remote`, `host` and `status` (`member`, `pending`, `former`, or `unknown` with `unreachable`) |
 | `createGroup` (`handle`, `displayName?`, `description?`, `joinPolicy?`, `publicRead?`) | makes a group with the account as founder |
 | `getGroup` (`group`) | the group as the account may see it: its name and config if it's public or the account is a member, has asked to join or is invited; its roles and members if the account's roles read the members space; what the account's roles let it change |
 | `putMember`, `removeMember` (`group`, `member`, `roles?`) | writes or deletes a membership. Without `roles`, a new member gets the default roles, which approves a join request |
@@ -512,8 +526,10 @@ App passwords and OAuth tokens from other apps can't use them.
 | `updateGroup` (`group`, `displayName?`, `description?`, `joinPolicy?`) | the group's `org.atgrp.about` (its other fields kept) and `org.atgrp.config`, in one batch |
 | `listJoinRequests`, `denyJoinRequest` | `org.atgrp.listJoinRequests` and `denyJoinRequest` as the member |
 | `listInvites`, `invite` (`invitee`: handle or DID), `revokeInvite` (`uri`) | the group's invites |
-| `join`, `cancelJoinRequest`, `leave` (`group`) | `requestJoin`, `cancelJoinRequest` and `leaveGroup` for the account |
-| `listMyInvites`, `createInbox` | the account's inbox and the invites in it from groups here |
+| `join`, `cancelJoinRequest`, `leave` (`group`) | `requestJoin`, `cancelJoinRequest` and `leaveGroup` for the account, at the group's host wherever it is, with the account's confirmation kept in step |
+| `listMyInvites`, `createInbox` | the account's inbox, the invites in it from groups here and elsewhere, and the groups it `blocked` |
+| `getRemoteGroup`, `ignoreInvite`, `blockGroup`, `unblockGroup`, `querySelfHistory`, `submitAppeal` | the account as a member of groups anywhere: [below](#members-here-groups-anywhere) |
+| `querySubjects` (`group`, `status?`, `tag?`, `sort?`, `limit?`, `cursor?`), `querySubjectHistory` (`group`, `subject`), `updateSubject` (`group`, `subject`, `cid?`, `status?`, `note?`, `addTags?`, `removeTags?`) | the group's moderation queue as the member: `org.atgrp.mod.querySubjects` and the rest, held to their roles (`authModerate`), each subject and actor with its handle |
 | `listSessions` (`group`), `revokeSession` (`group`, `id`) | the apps signed in to the group: the account's own, or everyone's for a member holding `authManageAdmin` (`all: true`). Each has `id`, `kind` (`oauth` or `appPassword`), `member`, `handle`, `clientId` and `scope` or `appPassword`, `signedInAt`, `refreshedAt` and `expiresAt`. A session that isn't the caller's to end is `403 Forbidden`, a missing one `400 NotFound` |
 | `createAppPassword` (`group`, `name`, `privileged?`, `scopes?`), `listAppPasswords` (`group`), `revokeAppPassword` (`group`, `name`) | the group's app passwords, as above. `createAppPassword` answers with the password, once; the listing has `name`, `member`, `handle`, `createdAt`, `privileged` and `scopes` |
 | `createJoinLink`, `listJoinLinks`, `revokeJoinLink`, `joinByLink`, `inviteByEmail` | [join links](#join-links) and [invites by email](#invites-by-email) |
@@ -522,7 +538,8 @@ App passwords and OAuth tokens from other apps can't use them.
 
 Writes count against the member's `space-write-hour` and `space-write-day`
 limits. On a cluster, a method naming a `group` runs on the node holding
-the group's shard. The two listings read groups only on the node holding
+the group's shard; the person methods and the member-side ones run on the
+node holding the account's. The two listings read groups only on the node holding
 the account's shard, as the sign-in chooser does.
 
 The server notes each invite a group here writes, from this page or from a
@@ -628,6 +645,83 @@ per line, oldest first, naming who acted, as `application/jsonl`. The spec
 leaves an export to the host, and the reference group host has none. Anyone
 else gets `403 Forbidden`.
 
+## Members here, groups anywhere
+
+An account on this server can be a member of a group on any group host, as
+it can of one here. The account page, and apps signed in to the account,
+reach a group the same way whatever its host.
+
+**Finding a group's host.** A group here is served in process. For any other
+group, the server reads the group's DID document. It uses the document's
+`#atgrp` service if it lists one. Otherwise it asks the group's
+`#atproto_pds` (`describeServer`) for its service DID, and checks that this
+DID's own document lists `#atgrp` at the same origin. The answer is cached
+for ten minutes. A group with no host that answers is `GroupNotFound`.
+
+**Proxying.** An app signed in to an account here can send
+`atproto-proxy: <group DID>#atgrp` with any `org.atgrp.*` method. The server
+finds the group's host as above and passes the call on with the account's
+service auth, as for any proxied call. The token's `aud` is the host's
+service DID, its `lxm` the method, and its `jti` is fresh each time. The
+account page's person methods sign the same way, with `aud`
+`<host DID>#atgrp`. A group host claims each `jti` once, so no token is
+reused.
+
+**Confirmations.** `org.atgrp.confirmation/self` is the member's record in
+their repo for the group's members space. This server writes it for an
+account here once the account is admitted: on `join` when admitted at once,
+on `joinByLink`, and for the founder of a group made here (by `prompt=create`,
+the account page or the operator). For a pending request, it is written once
+the request turns out to be answered: the next time `listMyGroups` or the
+group's page reads the group. The server deletes it when the account leaves
+(also when the host says `NotAMember`, as for someone put out). The account's
+PDS tells the group's host as it tells any space authority. A pending request
+to a group elsewhere is noted on the account (`grpjoin/`, see
+[Storage](#storage)) until it is answered or withdrawn.
+
+**Reading a group elsewhere.** `getRemoteGroup` (`group`) shows a group
+hosted elsewhere as the account sees it: its name, description and join
+policy when the account may read its meta space, the account's roles when
+it is a member, its pending request, and the invites from it. The server
+reads these the way a syncer does. It mints a delegation token here and asks
+the group's host for a space credential (`authorizeSpaceSync`) bound to a
+key made for it. It then reads with signed `getRecord` calls, checking each
+record's MAC against the group's KEM key. Nothing on that page manages the
+group; that happens in an app signed in to the group at its own server.
+
+**Invites from elsewhere.** A group elsewhere writes its invite in its own
+repo for the account's inbox, and tells this server (`notifyRepoUpdate`),
+which adds the group to the inbox's writers. `listMyInvites` reads the
+invites from each such group's host, using a credential the account (the
+inbox's authority) issues itself. It leaves out groups the account is
+already in, invites it ignored, and expired ones, and lists each group's 3
+newest at most.
+
+**Ignoring and blocking.** These are the account's own controls; the spec
+names neither.
+
+| Method | What it does |
+|---|---|
+| `ignoreInvite` (`uri`) | hides one invite in the account's inbox from its page (the newest 50 per group are remembered). The record is the group's and stays; a newer invite from the group shows |
+| `blockGroup` (`group`) | removes the group from the inbox's writers and refuses its writes from then on, so its invites there go away and it can't write again. It also drops the hint of invites from a group here |
+| `unblockGroup` (`group`) | lets it invite again |
+
+The inbox also takes at most 200 groups as writers: a write from a new group
+past that is refused (`403`), as is one from a blocked group. Both refusals
+come from `notifyRepoUpdate`, so the group's host drops the notice rather
+than retrying it.
+
+**Moderation about you.** `querySelfHistory` (`group`, `limit?`, `cursor?`)
+and `submitAppeal` (`group`, `subject`, `note?`) are
+`org.atgrp.mod.querySelfHistory` and `submitAppeal` for the account, at the
+group's host wherever it is. The history shows what the group's moderators
+decided about the account and its records: status changes, labels and
+ejections, without reports, notes or who acted. The group's page lists the
+history and offers **Appeal** on each subject decided on.
+
+The member-side methods run on the node holding the account's shard, as do
+`join`, `cancelJoinRequest` and `leave`.
+
 ## Storage
 
 Outside Spaces' own rows:
@@ -655,6 +749,10 @@ Outside Spaces' own rows:
   to). `digest` is a keyed hash of the code; the code isn't stored.
 - `grpnotice/{member}` (private, on the group): the notices a member turned
   off for the group, and when each kind was last mailed to them.
+- `grpjoin/{group}`, `grpblock/{group}` and `grpignore/{group}` (private,
+  on the member): a pending request to a group elsewhere (`createdAt`,
+  `message`), a blocked group (`at`), and the invites the member ignored
+  from a group (`uris`, at most 50). Deleting the account deletes them.
 - OAuth sessions and remembered consent for a group carry the member.
 - A group's app passwords are an account's app password rows (`apppass/`,
   `apphash/`, private, on the group) with a `member`, and the sessions made
@@ -715,8 +813,20 @@ Known differences:
   and an account arriving by `createAccount` doesn't become a group: its
   migration session would be a group session with no member. A group can
   move out of this server, not into it yet.
-- On the account page: groups hosted on other servers, invites from them,
-  and a moderation queue (the history can be downloaded).
+- Managing a group hosted elsewhere from this account page. Its page here
+  only joins, leaves, and shows and appeals its moderators' decisions about
+  the account; the rest takes an app signed in to the group at its host.
+- An invite from a group elsewhere written before the account's inbox
+  exists is lost: this server refuses the group's notice (there is no
+  space to write in), and the group's host drops it. The group has to
+  invite again once the inbox is there.
+- A confirmation for a request answered while nobody is looking: the
+  server writes it the next time the account's groups or the group's page
+  is read, not when the group answers (no host tells the member's PDS).
+- On a cluster, a confirmation for a group made here, or joined by link,
+  is written only when the founder or member is on the node holding the
+  group's shard. The account page's listings read groups here only on the
+  account's node.
 - Joining with a link from another server: a link works only for an
   account here.
 - Notices to members hosted elsewhere, and digests: a member here gets at

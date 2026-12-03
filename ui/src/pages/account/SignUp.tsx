@@ -4,14 +4,14 @@ import { domainOf } from '../../lib/domains'
 import { safeNext } from '../../lib/groups'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
-import { call, setSession, XrpcError } from '../../lib/xrpc'
+import { acall, call, setSession, XrpcError } from '../../lib/xrpc'
 import { markSignedIn } from './ProtectIdentity'
 
-type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean; vlpds?: { signupEmailConfirmation?: boolean } }
+type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean; vlpds?: { signupEmailConfirmation?: boolean; groups?: boolean } }
 
 /** A sign-up waiting for its email (vlpds.account.startSignup), kept for a
  * reload of this tab. */
-type Pending = { token: string; email: string; handle: string; sent: boolean; notice?: string }
+type Pending = { token: string; email: string; handle: string; sent: boolean; notice?: string; inbox?: boolean }
 const PKEY = 'vlpds.pendingSignup'
 
 function loadPending(): Pending | null {
@@ -30,6 +30,14 @@ function savePending(p: Pending | null) {
   } catch {
     // private mode: only this page's state
   }
+}
+
+/**
+ * With --groups, an inbox for group invites if they asked for one (vlpds.groups.createInbox), so
+ * groups on other servers can invite them. Best effort: the account page offers it again.
+ */
+async function makeInbox(want: boolean | undefined) {
+  if (want) await acall('vlpds.groups.createInbox', { body: {} }).catch(() => {})
 }
 
 /** Where a new account goes: back to the join page it came from (`?next=`), else its overview. */
@@ -51,6 +59,7 @@ export function SignUp() {
   const [error, setError] = useState<unknown>()
   const [picked, setPicked] = useState<string>()
   const [pending, setPendingState] = useState<Pending | null>(loadPending)
+  const [inbox, setInbox] = useState(false)
   const setPending = (p: Pending | null) => {
     savePending(p)
     setPendingState(p)
@@ -60,6 +69,7 @@ export function SignUp() {
   const linked = `.${(q.get('domain') ?? '').trim().toLowerCase().replace(/^[@.]+/, '')}`
   const domain = picked ?? (domains.includes(linked) ? linked : (domains[0] ?? ''))
   const inviteRequired = !!d.data?.inviteCodeRequired
+  const groups = !!d.data?.vlpds?.groups
   const label = handle.trim().replace(/^@/, '').toLowerCase()
   const under = domainOf(label, domains)
 
@@ -72,12 +82,13 @@ export function SignUp() {
       const body = { handle: full, email: email.trim(), password, inviteCode: invite.trim() || undefined }
       if (d.data?.vlpds?.signupEmailConfirmation) {
         const out = await call('vlpds.account.startSignup', { body })
-        setPending({ token: out.signupToken, email: out.email, handle: out.handle, sent: !!out.emailSent, notice: out.message })
+        setPending({ token: out.signupToken, email: out.email, handle: out.handle, sent: !!out.emailSent, notice: out.message, inbox: groups && inbox })
         return
       }
       const out = await call('com.atproto.server.createAccount', { body })
       markSignedIn()
       setSession(out)
+      await makeInbox(groups && inbox)
       navigate(afterSignUp(), { replace: true })
     } catch (err) {
       setError(err)
@@ -159,6 +170,18 @@ export function SignUp() {
                   <input type="text" value={invite} onChange={(e) => setInvite(e.target.value)} autoCapitalize="none" spellCheck={false} required />
                 </Field>
               )}
+              {groups && (
+                <label className="check">
+                  <input type="checkbox" checked={inbox} onChange={(e) => setInbox(e.target.checked)} />
+                  <span>
+                    Receive group invites
+                    <span className="small muted" style={{ display: 'block' }}>
+                      An inbox where groups on other servers can leave you an invite. Groups here can invite you without one. You can make it later, under
+                      Groups.
+                    </span>
+                  </span>
+                </label>
+              )}
               <div className="row between">
                 <Link to="/account" className="small">
                   Already have an account? Sign in
@@ -195,6 +218,7 @@ function CheckEmail({ pending, onChange, onBack }: { pending: Pending; onChange:
       onChange(null)
       markSignedIn()
       setSession(out)
+      await makeInbox(pending.inbox)
       navigate(afterSignUp(), { replace: true })
     } catch (err) {
       if (err instanceof XrpcError && err.error === 'ExpiredSignup') onChange(null)

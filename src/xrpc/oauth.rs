@@ -1274,13 +1274,31 @@ async fn group_consent_step(app: &App, flow: Flow, group: &Account, member: &str
         Err(e) => return server_error_page(app, "Authorization failed", &e.description),
     }
     let scope = n.granted.join(" ");
-    let rows = rollup::rows(&rollup::Request {
-        scope: &scope,
-        sets: &[],
-        client_id: &flow.client.id,
-        loopback: flow.client.loopback,
-        names: None,
-    });
+    // the spaces by their declared names, a `self` one as the group's
+    let names = match app.config.spaces {
+        true => {
+            let all = format!("{scope} {}", n.withheld.join(" "));
+            let mut names = space_names(app, &all, &[], true).await;
+            names.acting_for = Some(group.handle.clone());
+            Some(names)
+        }
+        false => None,
+    };
+    let rows_of = |scope: &str| {
+        rollup::rows(&rollup::Request {
+            scope,
+            sets: &[],
+            client_id: &flow.client.id,
+            loopback: flow.client.loopback,
+            names: names.as_ref(),
+        })
+    };
+    let rows = rows_of(&scope);
+    // what isn't granted, in the same words (the scopes themselves too)
+    let withheld_rows = match n.withheld.is_empty() {
+        true => vec![],
+        false => rows_of(&n.withheld.join(" ")),
+    };
     let member_handle = match account_any(app, member).await {
         Ok(a) => a.handle,
         Err(_) => flow
@@ -1293,7 +1311,7 @@ async fn group_consent_step(app: &App, flow: Flow, group: &Account, member: &str
     };
     let csrf = flow.csrf(app);
     let name = server_name(app);
-    let g = ui::GroupConsent { member_handle: &member_handle, withheld: &n.withheld };
+    let g = ui::GroupConsent { member_handle: &member_handle, withheld: &n.withheld, withheld_rows: &withheld_rows };
     let body =
         ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), &group.did, &group.handle, None, Some(&g), &rows);
     flow.page(app, body)
@@ -1467,6 +1485,7 @@ async fn space_names(
     rollup::SpaceNames {
         decls: decls.into_iter().flatten().collect(),
         handles: handles.into_iter().flatten().collect(),
+        acting_for: None,
     }
 }
 

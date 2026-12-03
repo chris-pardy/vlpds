@@ -97,7 +97,12 @@ pub(super) async fn caller(app: &Arc<App>, lxm: &str, req: Request) -> XResult<C
         let did = service_caller(app, req.headers(), lxm).await?;
         return Ok(Caller::Person(did, req));
     };
-    if proxy.split('#').next() != Some(app.jwt.service_did.as_str()) {
+    let named = proxy.split('#').next().unwrap_or_default();
+    // this service, or (the member side, `groups_member`) a group on this
+    // node by its own DID
+    let ours =
+        named == app.jwt.service_did || (proxy.ends_with("#atgrp") && super::groups_member::here(app, named).await);
+    if !ours {
         return Ok(Caller::Passed(super::proxy::fallback(State(app.clone()), req).await));
     }
     // addressed to this host from a session here: served in process

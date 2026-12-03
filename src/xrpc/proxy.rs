@@ -226,8 +226,25 @@ async fn parse_proxy_header<'a>(app: &'a App, proxy_to: &str) -> XResult<Target<
         return Ok(configured(&app.config.appview, "bsky_appview").expect("checked"));
     }
     let doc = resolve_did(app, did).await.map_err(|_| bad("could not resolve proxy did"))?;
-    let url = did_resolver::service_endpoint(&doc, service_id)
-        .ok_or_else(|| bad("could not resolve proxy did service url"))?;
+    let url = match did_resolver::service_endpoint(&doc, service_id) {
+        Some(url) => url,
+        // `<group DID>#atgrp` (--groups): the group's host, found from its
+        // `#atproto_pds` (`groups_member::remote_host`)
+        None if service_id == "atgrp" && app.config.groups => {
+            let host = super::groups_member::remote_host(app, did)
+                .await
+                .map_err(|_| bad("could not resolve proxy did service url"))?;
+            return Ok(Target {
+                url: Cow::Owned(host.endpoint.clone()),
+                did: Cow::Owned(host.service.clone()),
+                service_id: Cow::Borrowed("atgrp"),
+                trusted: false,
+                fallback: None,
+                overridden: false,
+            });
+        }
+        None => return Err(bad("could not resolve proxy did service url")),
+    };
     Ok(Target {
         url: Cow::Owned(url),
         did: Cow::Owned(did.into()),
