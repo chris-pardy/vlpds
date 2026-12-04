@@ -20,22 +20,40 @@
 //!   group. Storage: `grpnotice/{member}` (private, on the group):
 //!   [`NoticeRow`].
 //!
+//! - People on other servers: the join page sends someone whose
+//!   account is elsewhere to sign in there (`owner_signin`, a
+//!   [`Purpose`]). The callback redeems the link for their DID the way
+//!   `joinByLink` does, writes their `org.atgrp.confirmation` at their server
+//!   with the sign-in's token, and the token is revoked. Leaving is the same
+//!   sign-in: `leaveGroup` for them, then the confirmation deleted there.
+//!   Either way the browser comes back with a *visitor session*
+//!   ([`Visitor`]): a cookie, MAC'd by the server, naming the DID, bound to
+//!   the browser's device cookie, gone after [`VISIT_SECS`]. Only
+//!   `getJoinLink` (which then answers `viewer`) and `joinByLink` (with the
+//!   CSRF token `viewer` carries, from this server's own page) read it; no
+//!   other endpoint looks at that cookie.
+//!
 //! Routing: every method names its `group` ([`GROUP_ROUTED`]), so on a
-//! cluster it runs where the group's shard is.
+//! cluster it runs where the group's shard is. The sign-in's callback runs
+//! where the browser lands.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use vlsync_store::segment::Mutation;
 
-use super::authn::Auth;
+use super::authn::{Auth, MaybeAuth};
 use super::group_acting::follow_now;
 use super::groups_account::{about_of, active_person, group_view, handle_of, is_public, me};
+use super::owner_signin::{Purpose, Remote, RemoteToken};
 use super::*;
 use crate::groups::join;
 use crate::groups::links::{self, NewLink};
+use crate::groups::model::CONFIRMATION;
 use crate::groups::perms::{self, Atom, Bundled, Held};
+use crate::groups::view::members_space;
 use crate::groups::view::GroupView;
+use crate::oauth::util as ou;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
@@ -167,14 +185,22 @@ struct CodeQ {
 /// code. The group's DID and handle always; its name, description and join
 /// policy when the link works or the group is public; `state` (`live`,
 /// `expired`, `usedUp`, `notFound`), and a live link's expiry and roles.
-async fn get_join_link(State(app): AppState, Query(q): Query<CodeQ>) -> XResult<Json<J>> {
+/// With a visitor session, `viewer`: who it is, whether they're in the
+/// group (then the group's name too), whether the group has heard of their
+/// confirmation, and the CSRF token their `joinByLink` sends.
+async fn get_join_link(State(app): AppState, headers: HeaderMap, Query(q): Query<CodeQ>) -> XResult<Response> {
     groups_on(&app)?;
     let peek = links::peek(&app, &q.group, &q.code).await?;
     let view = GroupView::load(&app, &q.group).await?;
     let handle = super::internal::account_anywhere(&app, &q.group).await?.handle;
     let public = is_public(&view);
+    let viewer = visitor(&app, &headers);
+    let member = match &viewer {
+        Some(v) => view.membership(&v.did).await?.is_some(),
+        None => false,
+    };
     let mut group = json!({"did": q.group, "handle": handle, "public": public});
-    if peek.state == "live" || public {
+    if peek.state == "live" || public || member {
         let about = about_of(&view).await?;
         group["displayName"] = json!(about["displayName"].as_str().unwrap_or(&handle));
         group["description"] = about["description"].clone();
@@ -186,7 +212,19 @@ async fn get_join_link(State(app): AppState, Query(q): Query<CodeQ>) -> XResult<
         out["roles"] = json!(row.roles);
         out["single"] = json!(row.max_uses == Some(1));
     }
-    Ok(Json(out))
+    if let Some(v) = viewer {
+        let confirmed = member && view.writers_with_records(&members_space(&q.group)).await?.contains(&v.did);
+        out["viewer"] = json!({
+            "did": v.did,
+            "handle": v.handle,
+            "member": member,
+            "confirmed": confirmed,
+            "csrf": visit_csrf(&app, &v),
+        });
+    }
+    let mut r = Json(out).into_response();
+    r.headers_mut().insert(header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    Ok(r)
 }
 
 #[derive(Deserialize)]
@@ -196,17 +234,224 @@ struct RedeemIn {
 }
 
 /// vlpds.groups.joinByLink: joins the signed-in account with a link
-/// (`crate::groups::links::redeem`).
-async fn join_by_link(State(app): AppState, Auth(creds): Auth, Json(inp): Json<RedeemIn>) -> XResult<Json<J>> {
+/// ([`redeem_link`]), or a visitor session's DID (someone on another
+/// server; their confirmation is theirs to write, as the sign-in's token
+/// is gone).
+async fn join_by_link(
+    State(app): AppState,
+    headers: HeaderMap,
+    MaybeAuth(creds): MaybeAuth,
+    Json(inp): Json<RedeemIn>,
+) -> XResult<Json<J>> {
+    let Some(creds) = creds else {
+        groups_on(&app)?;
+        let v = visitor_writing(&app, &headers)?;
+        return Ok(Json(redeem_link(&app, &v.did, &inp.group, &inp.code).await?.to_json()));
+    };
     let me = me(&app, &creds)?;
     active_person(&app, &me).await?;
-    crate::ratelimit::check_space_write(Some(&me), crate::ratelimit::CREATE_POINTS)?;
-    let joined = links::redeem(&app, &inp.group, &me, &inp.code).await?;
-    follow_now(&app, &inp.group).await;
+    let joined = redeem_link(&app, &me, &inp.group, &inp.code).await?;
     if matches!(joined, join::Joined::Admitted { .. }) {
         super::groups_member::confirm_if_here(&app, &me, &inp.group).await;
     }
     Ok(Json(joined.to_json()))
+}
+
+/// Joins `who` (here or elsewhere) to `group` with `code`
+/// (`crate::groups::links::redeem`): every redemption's path.
+async fn redeem_link(app: &Arc<App>, who: &str, group: &str, code: &str) -> XResult<join::Joined> {
+    crate::ratelimit::check_space_write(Some(who), crate::ratelimit::CREATE_POINTS)?;
+    let joined = links::redeem(app, group, who, code).await?;
+    follow_now(app, group).await;
+    Ok(joined)
+}
+
+// ---------------------------------------------------------------- people on other servers
+
+/// The visitor session's cookie.
+const VISIT_COOKIE: &str = "vlpds-visit";
+/// How long a visitor session lasts.
+pub const VISIT_SECS: i64 = 600;
+/// The header a visitor's `joinByLink` carries: `viewer.csrf`.
+pub const VISIT_CSRF_HEADER: &str = "x-vlpds-visit";
+
+/// Someone whose account is on another server, back from signing in there:
+/// their DID, for `getJoinLink` and `joinByLink` only.
+pub(super) struct Visitor {
+    pub did: String,
+    pub handle: String,
+    raw: String,
+}
+
+fn visit_key(app: &App, what: &str) -> [u8; 32] {
+    ou::derive_secret(&app.config.jwt_secret, what)
+}
+
+/// The visitor session's cookie for `remote`, bound to `device` (the
+/// browser's device cookie).
+fn visit_cookie(app: &App, remote: &Remote, device: &str) -> axum::http::HeaderValue {
+    let exp = ou::now_secs() + VISIT_SECS;
+    let j = json!({"did": remote.did, "handle": remote.handle, "dev": device, "exp": exp});
+    let payload = ou::b64u(super::server::to_json_bytes(&j));
+    let mac = ou::b64u(ou::hmac_sha256(&visit_key(app, "group-visit"), &[payload.as_bytes()]));
+    let secure = if app.public_url.starts_with("https://") { "; Secure" } else { "" };
+    // XRPC calls only, from this site's own pages only
+    let c =
+        format!("{VISIT_COOKIE}={payload}.{mac}; Path=/xrpc; HttpOnly; SameSite=Strict; Max-Age={VISIT_SECS}{secure}");
+    axum::http::HeaderValue::from_str(&c).expect("a cookie of base64url")
+}
+
+/// The browser's visitor session: the server's MAC, unexpired, and bound to
+/// the device cookie the request carries.
+pub(super) fn visitor(app: &App, headers: &HeaderMap) -> Option<Visitor> {
+    if !app.config.groups {
+        return None;
+    }
+    let raw = super::oauth::cookie(headers, VISIT_COOKIE)?;
+    let (payload, mac) = raw.split_once('.')?;
+    let want = ou::b64u(ou::hmac_sha256(&visit_key(app, "group-visit"), &[payload.as_bytes()]));
+    if !vlatproto::xrpc::token_eq(mac, &want) {
+        return None;
+    }
+    let j: J = serde_json::from_slice(&ou::b64u_decode(payload)?).ok()?;
+    if j["exp"].as_i64()? < ou::now_secs() {
+        return None;
+    }
+    let device = super::oauth::device_cookie_id(headers)?;
+    if j["dev"].as_str() != Some(device.as_str()) {
+        return None;
+    }
+    Some(Visitor { did: j["did"].as_str()?.into(), handle: j["handle"].as_str().unwrap_or("").into(), raw })
+}
+
+fn visit_csrf(app: &App, v: &Visitor) -> String {
+    ou::b64u(ou::hmac_sha256(&visit_key(app, "group-visit-csrf"), &[v.raw.as_bytes()]))
+}
+
+/// A visitor's write: from this server's own page (Fetch-Metadata) with the
+/// CSRF token `getJoinLink` gave it.
+fn visitor_writing(app: &App, headers: &HeaderMap) -> XResult<Visitor> {
+    let none = || XrpcError::auth("Sign in to join");
+    let v = visitor(app, headers).ok_or_else(none)?;
+    let sent = headers.get(VISIT_CSRF_HEADER).and_then(|h| h.to_str().ok());
+    if !super::server::own_page(headers) || !sent.is_some_and(|t| vlatproto::xrpc::token_eq(t, &visit_csrf(app, &v))) {
+        return Err(none());
+    }
+    Ok(v)
+}
+
+/// The group's page a [`Purpose`] came from, with `query` (what came of it).
+pub(super) fn back_to_page(p: &Purpose, query: &str) -> Response {
+    let enc = ou::encode_uri_component;
+    let path = match p {
+        Purpose::Join { group, code } => {
+            let code = code.as_bytes().chunks(4).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>();
+            format!("/groups/join/{}/{}", enc(group), enc(&code.join("-")))
+        }
+        Purpose::Leave { group } => format!("/groups/leave/{}", enc(group)),
+    };
+    super::oauth::redirect_to(&format!("{path}?{query}"))
+}
+
+/// Back from signing in at `remote`'s own server for `p`, with its token
+/// (which the caller revokes once this returns): join with the link and
+/// then write their confirmation there, or leave and then delete it. The
+/// confirmation's write comes after the membership, so the group already
+/// takes their server's notice of it. Answers the way back to the page,
+/// with a visitor session for this browser (`device`).
+pub(super) async fn signed_in_elsewhere(
+    app: &Arc<App>,
+    remote: &Remote,
+    device: &str,
+    p: &Purpose,
+    tok: &mut RemoteToken,
+) -> Response {
+    let fail = |e: XrpcError| format!("error={}", ou::encode_uri_component(&e.error));
+    let outcome = match p {
+        Purpose::Join { group, code } => match redeem_link(app, &remote.did, group, code).await {
+            Ok(_) => match confirmation_there(app, tok, group, true).await {
+                true => "joined=1".to_string(),
+                false => "joined=1&unconfirmed=1".to_string(),
+            },
+            Err(e) => fail(e),
+        },
+        Purpose::Leave { group } => {
+            let left = async {
+                crate::ratelimit::check_space_write(Some(&remote.did), crate::ratelimit::DELETE_POINTS)?;
+                join::leave_group(app, &remote.did, group).await?;
+                follow_now(app, group).await;
+                Ok::<_, XrpcError>(())
+            };
+            match left.await {
+                Ok(()) => match confirmation_there(app, tok, group, false).await {
+                    true => "left=1".to_string(),
+                    false => "left=1&kept=1".to_string(),
+                },
+                Err(e) if e.error == "NotAMember" => {
+                    // out already (put out, or left before): tidy theirs
+                    confirmation_there(app, tok, group, false).await;
+                    fail(e)
+                }
+                Err(e) => fail(e),
+            }
+        }
+    };
+    let mut r = back_to_page(p, &outcome);
+    r.headers_mut().append(header::SET_COOKIE, visit_cookie(app, remote, device));
+    r
+}
+
+/// Writes (`put`) or deletes the person's `org.atgrp.confirmation/self` in
+/// `group`'s members space at their own server, with their token. False
+/// when their server refuses (no space scope granted, no Spaces) or can't
+/// be reached: logged, and their membership stands.
+async fn confirmation_there(app: &App, tok: &mut RemoteToken, group: &str, put: bool) -> bool {
+    let did = tok.did().to_string();
+    let current = members_space(group).uri();
+    // an older Spaces alpha names a space `at://{authority}/space/{type}/{skey}`
+    let legacy = crate::state::stored_space_uri(&current).into_owned();
+    for (i, space) in [current, legacy].into_iter().enumerate() {
+        let (nsid, body) = match put {
+            true => (
+                "com.atproto.space.putRecord",
+                json!({"space": space, "repo": did, "collection": CONFIRMATION, "rkey": "self",
+                    "record": {"$type": CONFIRMATION, "createdAt": vlatproto::events::now_rfc3339()}}),
+            ),
+            false => (
+                "com.atproto.space.deleteRecord",
+                json!({"space": space, "repo": did, "collection": CONFIRMATION, "rkey": "self"}),
+            ),
+        };
+        match tok.xrpc(app, nsid, Some(&body)).await {
+            Ok((200, _)) => return true,
+            Ok((st, b)) => {
+                tracing::info!(group, %did, %st, "a confirmation at the member's server: {nsid} refused: {b}");
+                if i > 0 || st != 400 || b["error"] != "InvalidRequest" {
+                    return false;
+                }
+            }
+            Err(e) => {
+                tracing::info!(group, %did, "a confirmation at the member's server: {nsid}: {e}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `p`'s link lets anyone in now (`getJoinLink`'s `live`), before
+/// anyone is sent off to sign in for it: else the refusal's code.
+pub(super) async fn live_link(app: &App, p: &Purpose) -> Result<(), String> {
+    let Purpose::Join { group, code } = p else { return Ok(()) };
+    match links::peek(app, group, code).await {
+        Ok(peek) => match peek.state {
+            "live" => Ok(()),
+            "expired" => Err("JoinLinkExpired".into()),
+            "usedUp" => Err("JoinLinkUsedUp".into()),
+            _ => Err("JoinLinkNotFound".into()),
+        },
+        Err(e) => Err(e.error),
+    }
 }
 
 // ---------------------------------------------------------------- invites by email

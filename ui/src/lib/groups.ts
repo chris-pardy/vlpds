@@ -32,7 +32,8 @@ export type Role = {
   admin: boolean
 }
 
-export type Member = { did: string; handle?: string | null; roles: string[]; createdAt: string }
+/** `confirmed`: whether the group has heard of their org.atgrp.confirmation. */
+export type Member = { did: string; handle?: string | null; roles: string[]; createdAt: string; confirmed?: boolean }
 
 export type PermissionSet = { id: string; title: string; detail: string }
 
@@ -110,7 +111,12 @@ export type LinkPeek = {
   expiresAt?: string | null
   roles?: string[]
   single?: boolean
+  /** Someone on another server, back from signing in there: their visitor session. */
+  viewer?: Viewer
 }
+
+/** A visitor session's person (getJoinLink): whether they're in the group, and the CSRF token their joinByLink sends. */
+export type Viewer = { did: string; handle: string; member: boolean; confirmed: boolean; csrf: string }
 
 export type JoinRequest = { member: string; handle?: string | null; createdAt: string; message?: string }
 
@@ -266,6 +272,52 @@ export function linkStateLabel(state: LinkState): string {
 /** The join page for a code: /groups/join/{group}/{code}. */
 export function joinPath(group: string, code: string): string {
   return `/groups/join/${encodeURIComponent(group)}/${encodeURIComponent(code)}`
+}
+
+/** A group's leave page, for members on other servers: /groups/leave/{group}. */
+export function leavePath(group: string): string {
+  return `/groups/leave/${encodeURIComponent(group)}`
+}
+
+/** Signing in at one's own server to join with a link or to leave a group (the server's /oauth/owner/start). */
+export function elsewhereUrl(identifier: string, to: { purpose: 'join'; group: string; code: string } | { purpose: 'leave'; group: string }): string {
+  const q = new URLSearchParams({ identifier: identifier.trim().replace(/^@/, ''), ...to })
+  return `/oauth/owner/start?${q}`
+}
+
+const ELSEWHERE_ERRORS: Record<string, string> = {
+  Cancelled: 'Signing in at your server was cancelled.',
+  NotElsewhere: "That account isn't on another server we can find. If it's on this server, sign in here instead.",
+  ServerUnreachable: "We couldn't reach your server to sign you in. Please try again in a while.",
+  SignInRefused: 'Your server turned down the sign-in from this site. Please try again, or ask its admin.',
+  SignInFailed: "Signing in at your server didn't work. Please try again.",
+  JoinLinkExpired: 'This link has expired.',
+  JoinLinkUsedUp: 'This link has already let in as many people as it may.',
+  JoinLinkNotFound: "This link doesn't work: it was revoked, whoever made it can no longer invite, or it was never one.",
+  NotAMember: "You weren't a member of this group.",
+  LastConfigurer: "You're the group's last admin: make someone else an admin before you leave.",
+  GroupNotFound: "This group isn't on this server, or it was deleted.",
+  RepoDeactivated: 'This group is deactivated.',
+  RepoTakendown: 'This group was taken down.',
+  RateLimitExceeded: 'Too many tries. Please wait a while and try again.',
+}
+
+/**
+ * What came of signing in at one's own server, as the server's redirect back says (`?joined=1`,
+ * `&unconfirmed=1`, `?left=1`, `&kept=1`, `?error=Code`). None when the page wasn't opened that way.
+ */
+export function elsewhereOutcome(q: URLSearchParams): { kind: 'ok' | 'warn' | 'err'; text: string; unconfirmed?: boolean } | undefined {
+  const err = q.get('error')
+  if (err) return { kind: 'err', text: ELSEWHERE_ERRORS[err] ?? `That didn't work (${err}). Please try again.` }
+  if (q.get('joined') === '1') return { kind: 'ok', text: "You're in.", unconfirmed: q.get('unconfirmed') === '1' }
+  if (q.get('left') === '1')
+    return q.get('kept') === '1'
+      ? {
+          kind: 'warn',
+          text: "You've left the group. Your server didn't let us delete your confirmation record there: apps ignore it without a membership, and you can delete it from an app on your server.",
+        }
+      : { kind: 'ok', text: "You've left the group." }
+  return undefined
 }
 
 /**

@@ -123,6 +123,26 @@ impl GroupView {
         Ok(out)
     }
 
+    /// The writers of `space` whose repo there holds a record, as their
+    /// servers last told the group: in the members space, the members whose
+    /// confirmation it has heard of (a member writes nothing else there).
+    pub async fn writers_with_records(&self, space: &SpaceRef) -> XResult<std::collections::BTreeSet<String>> {
+        let empty = crate::space::lthash::LtHash::default().digest();
+        let sid = state::space_id(&space.uri());
+        let base = state::space_prefix(state::SPACE_WRITER_FAMILY, &self.did, &sid);
+        let end = vlsync_store::keys::prefix_end(&base);
+        let mut iter = self.snap.scan(base.clone()..end).await.map_err(XrpcError::from_err)?;
+        let mut out = std::collections::BTreeSet::new();
+        while let Some(kv) = iter.next().await.map_err(XrpcError::from_err)? {
+            let did = String::from_utf8(kv.key[base.len()..].to_vec()).map_err(XrpcError::from_err)?;
+            let row = crate::space::rows::WriterRow::decode(&kv.value).map_err(XrpcError::from_err)?;
+            if did != self.did && row.hash != empty {
+                out.insert(did);
+            }
+        }
+        Ok(out)
+    }
+
     /// The group's record at `path` in its members space.
     pub async fn members_record(&self, path: &str) -> XResult<Option<Value>> {
         let sid = state::space_id(&members_space(&self.did).uri());

@@ -552,9 +552,10 @@ invitee's inbox, when the inbox is on this server.
 A member whose roles may invite (those that may write an `org.atgrp.invite`;
 `authManageMembers` does) can make a *join link* on the group's page.
 Whoever opens it and signs in here joins the group, whatever its
-`joinPolicy`, as an invite admits its recipient. Neither the spec nor the
-reference group host has join links: they are this server's own, and work
-only for accounts here.
+`joinPolicy`, as an invite admits its recipient. Someone whose account is
+on another server can use one too, by signing in at their own server from
+the link's page (see [The join page](#the-join-page)). Neither the spec nor
+the reference group host has join links: they are this server's own.
 
 A link may have an expiry, a number of people it lets in (1 to 10,000, or
 any number), and roles it gives on top of the group's default roles, each
@@ -574,22 +575,79 @@ opens one stays as they are and spends no use.
 | `createJoinLink` (`group`, `expiresAt?`, `maxUses?`, `roles?`) | a new link: its `code`, the join page's `url`, and the link as `listJoinLinks` shows it | `Forbidden`, `NotAssignable`, `InvalidRequest` (an expiry in the past, `maxUses` out of range, a role the group doesn't have, 200 links already) |
 | `listJoinLinks` (`group`) | the group's links, newest first: `id`, `createdBy`, `createdAt`, `expiresAt`, `maxUses`, `uses`, `roles`, `email`, `hint`, `state` (`live`, `expired`, `usedUp`) | `Forbidden` |
 | `revokeJoinLink` (`group`, `id`) | deletes one | `Forbidden`, `JoinLinkNotFound` |
-| `getJoinLink` (`group`, `code`), no session | what the join page shows: the group's DID and handle; its name, description and join policy when the link works or the group is public; `state` (`live`, `expired`, `usedUp`, `notFound`); a live link's expiry, roles and whether it's for one person | `GroupNotFound` |
-| `joinByLink` (`group`, `code`) | joins the signed-in account, answering as `requestJoin` does | `JoinLinkNotFound`, `JoinLinkExpired`, `JoinLinkUsedUp`, and `requestJoin`'s own |
+| `getJoinLink` (`group`, `code`), no session | what the join page shows: the group's DID and handle; its name, description and join policy when the link works or the group is public (or the visitor is in it); `state` (`live`, `expired`, `usedUp`, `notFound`); a live link's expiry, roles and whether it's for one person. With a visitor session, `viewer`: `did`, `handle`, `member`, `confirmed` (the group has heard of their confirmation) and the `csrf` token its `joinByLink` sends | `GroupNotFound` |
+| `joinByLink` (`group`, `code`) | joins the signed-in account, or a visitor session's DID, answering as `requestJoin` does | `JoinLinkNotFound`, `JoinLinkExpired`, `JoinLinkUsedUp`, and `requestJoin`'s own |
 
 These are account page methods (`vlpds.groups.*`, the account's own full
-session) except `getJoinLink`. Making, revoking and joining count against
-the member's `space-write-hour` and `space-write-day` limits.
+session) except `getJoinLink`, and `joinByLink` with a visitor session.
+Making, revoking and joining count against the member's (or visitor's DID's)
+`space-write-hour` and `space-write-day` limits.
 
 ### The join page
 
 A link is `https://<this server>/groups/join/<group DID>/<code>`. The page
 shows the group's name and description (a private group's only while the
 link works) and what the link does. Signed in, joining is one click.
-Signed out, the visitor signs in there, or makes an account and comes back
-to it. Someone whose account is on another server is told the link needs an
-account here, and shown the group's handle and DID to ask to join from
-their own server's app; joining from elsewhere with a link isn't built.
+Signed out, the page asks one thing, the visitor's handle, and goes by the
+answer: an account on another server signs in there (below), an account
+here signs in here, and a handle nobody can find is told so. Making an
+account here is a small link underneath, for someone with none anywhere,
+never the way in for someone who has one elsewhere.
+
+**Joining from another server.** The page checks the handle names an
+account elsewhere (`/oauth/owner/where`), and
+`/oauth/owner/start?purpose=join&group=…&code=…` takes it from there. That
+needs `--groups` only, not `--controlled-accounts`.
+
+1. The server checks the link works now (a dead one goes back to the page
+   with its refusal), resolves the handle to a DID, the DID to its PDS and
+   that PDS to its authorization server, and pushes a request there (PAR,
+   PKCE, DPoP, `login_hint`) as this server's client for that group,
+   `/oauth/owner/groups/<group DID>/client-metadata.json`. It asks for
+   `atproto` and
+   `space:org.atgrp.members?authority=<group DID>&skey=self&collection=org.atgrp.confirmation&action=create&action=update`,
+   which that document declares word for word: one group's members space,
+   one collection, nothing to read. If the server refuses the request (a
+   server without space scopes may refuse the scope, or the document
+   declaring it), it asks again as `/oauth/owner/basic/client-metadata.json`
+   for `atproto` alone.
+2. The person signs in at their own server and allows it. The callback
+   takes only the browser that started it (the device cookie), once, and
+   checks the token's `sub` is the DID it started with.
+3. It redeems the link for that DID, as `joinByLink` does for an account
+   here: the link's expiry, uses, roles and its maker's right to invite are
+   checked again, the join policy ignored, and someone already in spends no
+   use.
+4. Then, with their token, it writes their `org.atgrp.confirmation/self` in
+   the group's members space at their server (`com.atproto.space.putRecord`,
+   the space as `at:space/…`, then once more in the older
+   `at://…/space/…` form if their server calls that URI invalid). Their
+   server tells this one, as it tells any space's authority.
+5. Then it revokes the token. Nothing of the other server's is kept.
+
+If the confirmation can't be written (the space scope wasn't granted, their
+server has no Spaces, or it can't be reached), they are in all the same,
+unconfirmed, and the page says so: the group's member list marks them
+*unconfirmed*, and apps may leave them out of the roster until they write
+it from an app of their own. Errors from their server come back to the page
+as a plain message: unreachable, refused the sign-in, cancelled, or failed.
+
+**The visitor session.** The browser comes back with a `vlpds-visit` cookie
+(`HttpOnly`, `SameSite=Strict`, `Path=/xrpc`) naming the DID and its handle,
+MAC'd by the server, bound to the browser's device cookie and good for ten
+minutes. It isn't a sign-in: only `getJoinLink` (which then answers
+`viewer`) and `joinByLink` read it, and `joinByLink` takes it only from this
+server's own page (`Sec-Fetch-Site: same-origin`) with the CSRF token
+`viewer.csrf` derived from the cookie. Every other endpoint ignores the
+cookie, so it gets what a signed-out caller gets. A `joinByLink` with it has
+no token of the person's server, so it can't write a confirmation: the page
+sends someone who isn't in yet through the sign-in again instead.
+
+**Leaving.** `/groups/leave/<group DID>` signs a member whose account is
+elsewhere in the same way (`purpose=leave`; the scope is the same with
+`action=delete`). The callback runs `leaveGroup` for that DID, then deletes
+their confirmation at their server where the token allows, then revokes the
+token.
 
 ## Invites by email
 
@@ -747,6 +805,11 @@ Outside Spaces' own rows:
 - `grplink/{digest}` (private, on the group): the group's join links
   (`id`, maker, expiry, uses, roles, the address an invite by email went
   to). `digest` is a keyed hash of the code; the code isn't stored.
+- `oauth:owner:{state}` / `oauth/owner` (private): a sign-in at another
+  server in progress, for a join link or leaving (as for an owner's
+  sign-in), with its purpose, the group, and the link's code sealed with a
+  key the state names. The callback deletes it; it's good for ten minutes.
+  The visitor session afterwards is a cookie only; nothing is stored.
 - `grpnotice/{member}` (private, on the group): the notices a member turned
   off for the group, and when each kind was last mailed to them.
 - `grpjoin/{group}`, `grpblock/{group}` and `grpignore/{group}` (private,
@@ -827,8 +890,15 @@ Known differences:
   is written only when the founder or member is on the node holding the
   group's shard. The account page's listings read groups here only on the
   account's node.
-- Joining with a link from another server: a link works only for an
-  account here.
+- Confirming later. A member who joined from another server unconfirmed
+  (their server refused the space scope or has no Spaces) has to write
+  their `org.atgrp.confirmation` from an app of their own; signing in with
+  the link again tries once more, and nothing else here retries it.
+- A visitor session can't leave. Leaving from another server is the leave
+  page's own sign-in, so the confirmation can be deleted with a token.
+- On a cluster, the callback of a sign-in from another server redeems the
+  link on whichever node the browser lands on. That has been tried on a
+  single node only.
 - Notices to members hosted elsewhere, and digests: a member here gets at
   most one mail an hour per group and kind, and nothing collects what
   came in meanwhile.

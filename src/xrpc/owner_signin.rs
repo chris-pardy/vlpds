@@ -18,8 +18,22 @@
 //!   `p/_controls:{did}\0contact` (only for a DID that controls accounts
 //!   here).
 //!
+//! - **Groups (`--groups`).** The same sign-in, for a join link's page
+//!   ([`Purpose::Join`]) or leaving a group here ([`Purpose::Leave`]), by
+//!   someone whose account is elsewhere. The callback acts as that DID with
+//!   the token, then revokes it (`groups_links::signed_in_elsewhere`): it
+//!   redeems the link and then writes their `org.atgrp.confirmation` at their
+//!   server, or leaves and deletes it. It asks, as a client of its own for
+//!   that group ([`Client::Group`]), for `atproto` and the one space scope
+//!   the write needs ([`confirmation_scope`]); where that's refused, as a
+//!   client declaring `atproto` alone ([`Client::Basic`]), for `atproto`. The
+//!   browser goes back to the group's page with a visitor session
+//!   (`groups_links`), not a sign-in here.
+//!
 //! Storage: `p/oauth:owner:{state}\0oauth/owner` ([`OwnerState`]), one flow,
 //! bound to the browser's device cookie, deleted by the callback that uses it.
+//! A join link's code in it is sealed with a key the state names, as a link's
+//! code is kept nowhere in the clear.
 
 use super::cas::{Cond, Op};
 use super::*;
@@ -35,12 +49,81 @@ const CONTACT: &str = "contact";
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const SCOPE: &str = "atproto account:email";
 const SCOPE_FALLBACK: &str = "atproto transition:email";
-/// What the client metadata declares: both of the above.
+/// What the owner client's metadata declares: both of the above.
 const DECLARED_SCOPE: &str = "atproto account:email transition:email";
+
+/// The space scope that writes (`join`) or deletes one's own
+/// `org.atgrp.confirmation/self` in `group`'s members space, and nothing
+/// else: one authority, one key, one collection, the actions the write takes.
+pub(super) fn confirmation_scope(group: &str, join: bool) -> String {
+    use crate::oauth::scopes::{Permission, SpacePermission};
+    let action = match join {
+        true => vec!["create".to_string(), "update".to_string()],
+        false => vec!["delete".to_string()],
+    };
+    Permission::Space(SpacePermission {
+        space_type: crate::groups::model::MEMBERS_SPACE.into(),
+        authority: group.into(),
+        skey: "self".into(),
+        collection: Some(vec![crate::groups::model::CONFIRMATION.into()]),
+        action,
+        manage: None,
+    })
+    .to_scope_string()
+}
+
+/// Which of this server's client identities a sign-in uses. A discoverable
+/// client may ask only for scopes its metadata declares, word for word, so a
+/// group's sign-ins have a document of their own naming that group's space;
+/// and a server that turns that down (its scopes are newer than the server)
+/// is asked again by one declaring nothing but `atproto`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Client {
+    /// A character's owner: `/oauth/owner/client-metadata.json`.
+    Owner,
+    /// `atproto` only: `/oauth/owner/basic/client-metadata.json`.
+    Basic,
+    /// Joining or leaving `group`: `/oauth/owner/groups/{group}/client-metadata.json`.
+    Group(String),
+}
+
+impl Client {
+    fn path(&self) -> String {
+        match self {
+            Client::Owner => "/oauth/owner/client-metadata.json".into(),
+            Client::Basic => "/oauth/owner/basic/client-metadata.json".into(),
+            Client::Group(g) => format!("/oauth/owner/groups/{g}/client-metadata.json"),
+        }
+    }
+
+    /// The scopes its metadata declares.
+    fn declared(&self) -> String {
+        match self {
+            Client::Owner => DECLARED_SCOPE.into(),
+            Client::Basic => "atproto".into(),
+            Client::Group(g) => format!("atproto {} {}", confirmation_scope(g, true), confirmation_scope(g, false)),
+        }
+    }
+
+    /// A discoverable https client; a dev server (plain http) is a loopback one.
+    fn id(&self, app: &App) -> String {
+        if app.public_url.starts_with("https://") {
+            format!("{}{}", app.public_url.trim_end_matches('/'), self.path())
+        } else {
+            format!(
+                "http://localhost?redirect_uri={}&scope={}",
+                ou::encode_uri_component(&callback_url(app)),
+                ou::encode_uri_component(&self.declared())
+            )
+        }
+    }
+}
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/oauth/owner/client-metadata.json", get(client_metadata))
+        .route("/oauth/owner/basic/client-metadata.json", get(basic_client_metadata))
+        .route("/oauth/owner/groups/{group}/client-metadata.json", get(group_client_metadata))
         .route("/oauth/owner/where", get(where_))
         .route("/oauth/owner/callback", get(callback))
         .route("/oauth/owner/start", get(start_for_account))
@@ -57,30 +140,43 @@ fn callback_url(app: &App) -> String {
     format!("{}/oauth/owner/callback", app.public_url.trim_end_matches('/'))
 }
 
-/// A discoverable https client; a dev server (plain http) is a loopback one.
 fn client_id(app: &App) -> String {
-    if app.public_url.starts_with("https://") {
-        format!("{}/oauth/owner/client-metadata.json", app.public_url.trim_end_matches('/'))
-    } else {
-        format!(
-            "http://localhost?redirect_uri={}&scope={}",
-            ou::encode_uri_component(&callback_url(app)),
-            ou::encode_uri_component(DECLARED_SCOPE)
-        )
-    }
+    Client::Owner.id(app)
 }
 
 async fn client_metadata(State(app): AppState) -> Response {
-    if !enabled(&app) {
+    match enabled(&app) {
+        true => metadata_of(&app, &Client::Owner),
+        false => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn basic_client_metadata(State(app): AppState) -> Response {
+    match app.config.groups {
+        true => metadata_of(&app, &Client::Basic),
+        false => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Only for a group here.
+async fn group_client_metadata(
+    State(app): AppState,
+    axum::extract::Path(group): axum::extract::Path<String>,
+) -> Response {
+    if !app.config.groups || crate::groups::join::require(&app, &group).await.is_err() {
         return StatusCode::NOT_FOUND.into_response();
     }
+    metadata_of(&app, &Client::Group(group))
+}
+
+fn metadata_of(app: &App, c: &Client) -> Response {
     let name = reqwest::Url::parse(&app.public_url).ok().and_then(|u| u.host_str().map(String::from));
     Json(json!({
-        "client_id": client_id(&app),
+        "client_id": c.id(app),
         "client_name": name,
         "client_uri": app.public_url,
-        "redirect_uris": [callback_url(&app)],
-        "scope": DECLARED_SCOPE,
+        "redirect_uris": [callback_url(app)],
+        "scope": c.declared(),
         "grant_types": ["authorization_code"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
@@ -239,6 +335,14 @@ fn proof(sk: &SigningKey, htm: &str, htu: &str, nonce: Option<&str>, ath: Option
     format!("{input}.{}", ou::b64u(sig.to_bytes()))
 }
 
+/// A DPoP request's body.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    None,
+    Form(&'a [(&'a str, &'a str)]),
+    Json(&'a J),
+}
+
 /// A DPoP request, once more with the server's nonce when it asks for one.
 /// (status, body, nonce to use next)
 async fn dpop_send(
@@ -247,7 +351,7 @@ async fn dpop_send(
     nonce: &mut Option<String>,
     method: reqwest::Method,
     url: &str,
-    form: Option<&[(&str, &str)]>,
+    body: Body<'_>,
     token: Option<&str>,
 ) -> Result<(u16, J), String> {
     for _ in 0..2 {
@@ -256,8 +360,10 @@ async fn dpop_send(
         if let Some(t) = token {
             rb = rb.header("Authorization", format!("DPoP {t}"));
         }
-        if let Some(f) = form {
-            rb = rb.form(f);
+        match body {
+            Body::None => {}
+            Body::Form(f) => rb = rb.form(f),
+            Body::Json(j) => rb = rb.json(j),
         }
         let r = rb.send().await.map_err(|e| e.to_string())?;
         let status = r.status().as_u16();
@@ -279,6 +385,70 @@ async fn dpop_send(
 
 // --- the flow ---
 
+/// Whether a refused PAR is worth asking again for less. An owner's
+/// sign-in: `invalid_scope` (granular scopes are newer than some servers). A
+/// group's: any refusal of the request, as a server that doesn't know space
+/// scopes may refuse them (`invalid_scope`) or the client metadata declaring
+/// them (`invalid_client_metadata`).
+fn refused_for_scope(group: bool, status: u16, body: &J) -> bool {
+    match group {
+        false => body["error"] == "invalid_scope",
+        true => (400..500).contains(&status),
+    }
+}
+
+/// What a sign-in is for when it isn't an OAuth request or the account
+/// page's: a group's join link or leaving a group (`--groups`), by someone
+/// whose account is elsewhere.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(super) enum Purpose {
+    /// Joining `group` with a link (`code`; sealed in the stored state).
+    Join { group: String, code: String },
+    /// Leaving `group`.
+    Leave { group: String },
+}
+
+impl Purpose {
+    pub(super) fn group(&self) -> &str {
+        match self {
+            Purpose::Join { group, .. } | Purpose::Leave { group } => group,
+        }
+    }
+
+    /// What to ask for, in order, as which client: the next when one is
+    /// refused ([`refused_for_scope`]).
+    fn attempts(p: Option<&Purpose>) -> Vec<(Client, String)> {
+        let Some(p) = p else { return vec![(Client::Owner, SCOPE.into()), (Client::Owner, SCOPE_FALLBACK.into())] };
+        let space = confirmation_scope(p.group(), matches!(p, Purpose::Join { .. }));
+        vec![(Client::Group(p.group().into()), format!("atproto {space}")), (Client::Basic, "atproto".into())]
+    }
+
+    /// The code sealed (or opened: the same xor) with a pad only this server
+    /// derives from `state`.
+    fn sealed(self, app: &App, state: &str, open: bool) -> Option<Purpose> {
+        self.sealed_with(&ou::derive_secret(&app.config.jwt_secret, "owner-join-code"), state, open)
+    }
+
+    fn sealed_with(self, key: &[u8; 32], state: &str, open: bool) -> Option<Purpose> {
+        let Purpose::Join { group, code } = self else { return Some(self) };
+        let pad = ou::hmac_sha256(key, &[state.as_bytes(), b"\0", group.as_bytes()]);
+        let bytes = match open {
+            true => hex::decode(&code).ok()?,
+            false => code.into_bytes(),
+        };
+        if bytes.len() > pad.len() {
+            return None;
+        }
+        let x: Vec<u8> = bytes.iter().zip(pad.iter()).map(|(a, b)| a ^ b).collect();
+        let code = match open {
+            true => String::from_utf8(x).ok()?,
+            false => hex::encode(x),
+        };
+        Some(Purpose::Join { group, code })
+    }
+}
+
 /// One sign-in at another server, from [`start`] to [`callback`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OwnerState {
@@ -286,6 +456,12 @@ struct OwnerState {
     /// The OAuth request here it continues; None for the account page.
     #[serde(default)]
     request_id: Option<String>,
+    /// A group's join link or leaving a group; None otherwise.
+    #[serde(default)]
+    purpose: Option<Purpose>,
+    /// The client id it was pushed as; None: the owner client's.
+    #[serde(default)]
+    client_id: Option<String>,
     remote: Remote,
     server: AuthServer,
     dpop_key: String,
@@ -309,17 +485,22 @@ fn page(app: &App, status: StatusCode, msg: &str) -> Response {
 
 /// Pushes a request to `remote`'s authorization server and sends the
 /// browser there. `request_id`: the OAuth request here it continues.
+/// `purpose`: a group's join link or leaving a group (with no request).
 pub(super) async fn start(
     app: &App,
     device: &store::Device,
     new_cookie: bool,
     request_id: Option<String>,
     remote: Remote,
+    purpose: Option<Purpose>,
 ) -> Response {
     let server = match auth_server(app, &remote.pds).await {
         Ok(s) => s,
         Err(e) => {
             tracing::info!(did = %remote.did, "owner sign-in: {e}");
+            if let Some(p) = &purpose {
+                return super::groups_links::back_to_page(p, "error=ServerUnreachable");
+            }
             return page(
                 app,
                 StatusCode::BAD_GATEWAY,
@@ -331,27 +512,31 @@ pub(super) async fn start(
     let verifier = ou::random_id("", 32);
     let challenge = ou::sha256_b64u(&verifier);
     let state = ou::random_id("", 24);
-    let (cid, cb) = (client_id(app), callback_url(app));
+    let cb = callback_url(app);
     let mut nonce = None;
     let mut pushed = None;
-    for scope in [SCOPE, SCOPE_FALLBACK] {
+    let attempts = Purpose::attempts(purpose.as_ref());
+    for (i, (client, scope)) in attempts.iter().enumerate() {
+        let cid = client.id(app);
         let form = [
             ("client_id", cid.as_str()),
             ("response_type", "code"),
             ("redirect_uri", cb.as_str()),
-            ("scope", scope),
+            ("scope", scope.as_str()),
             ("state", state.as_str()),
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
             ("login_hint", remote.did.as_str()),
         ];
-        match dpop_send(app, &sk, &mut nonce, reqwest::Method::POST, &server.par, Some(&form), None).await {
+        match dpop_send(app, &sk, &mut nonce, reqwest::Method::POST, &server.par, Body::Form(&form), None).await {
             Ok((201 | 200, b)) => {
-                pushed = b["request_uri"].as_str().map(String::from);
+                pushed = b["request_uri"].as_str().map(|u| (u.to_string(), cid));
                 break;
             }
-            // granular scopes are newer than some servers
-            Ok((_, b)) if b["error"] == "invalid_scope" && scope == SCOPE => continue,
+            Ok((st, b)) if i + 1 < attempts.len() && refused_for_scope(purpose.is_some(), st, &b) => {
+                tracing::info!(did = %remote.did, %st, %scope, "owner sign-in PAR refused, asking for less: {b}");
+                continue;
+            }
             Ok((st, b)) => {
                 tracing::info!(did = %remote.did, %st, "owner sign-in PAR refused: {b}");
                 break;
@@ -362,7 +547,18 @@ pub(super) async fn start(
             }
         }
     }
-    let Some(request_uri) = pushed else {
+    // the link's code isn't kept in the clear
+    let sealed = match &purpose {
+        Some(p) => match p.clone().sealed(app, &state, false) {
+            Some(s) => Some(s),
+            None => return super::groups_links::back_to_page(p, "error=JoinLinkNotFound"),
+        },
+        None => None,
+    };
+    let Some((request_uri, cid)) = pushed else {
+        if let Some(p) = &purpose {
+            return super::groups_links::back_to_page(p, "error=SignInRefused");
+        }
         return page(
             app,
             StatusCode::BAD_GATEWAY,
@@ -372,6 +568,8 @@ pub(super) async fn start(
     let row = OwnerState {
         device_id: device.id.clone(),
         request_id,
+        purpose: sealed,
+        client_id: Some(cid.clone()),
         remote,
         server: server.clone(),
         dpop_key: seed,
@@ -410,6 +608,8 @@ struct CallbackQ {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    error_description: Option<String>,
+    #[serde(default)]
     iss: Option<String>,
 }
 
@@ -434,7 +634,7 @@ async fn callback(State(app): AppState, headers: HeaderMap, Query(q): Query<Call
         Ok(None) => return page(&app, StatusCode::BAD_REQUEST, EXPIRED),
         Err(e) => return page(&app, e.status, &e.message),
     };
-    let Ok(st) = serde_json::from_slice::<OwnerState>(&raw) else {
+    let Ok(mut st) = serde_json::from_slice::<OwnerState>(&raw) else {
         return page(&app, StatusCode::BAD_REQUEST, EXPIRED);
     };
     if st.created_at + STATE_TTL < ou::now_secs() {
@@ -452,8 +652,22 @@ async fn callback(State(app): AppState, headers: HeaderMap, Query(q): Query<Call
         Ok(_) => return page(&app, StatusCode::BAD_REQUEST, EXPIRED),
         Err(e) => return page(&app, e.status, &e.message),
     }
+    if let Some(p) = st.purpose.take() {
+        let Some(p) = p.sealed(&app, &state, true) else { return page(&app, StatusCode::BAD_REQUEST, EXPIRED) };
+        if !app.config.groups {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        st.purpose = Some(p);
+    }
     let host = host_of(&st.server.issuer);
-    if q.error.is_some() {
+    if let Some(e) = &q.error {
+        if let Some(p) = &st.purpose {
+            // turned down there, or their server's own error: back to the
+            // group's page, as it was
+            tracing::info!(did = %st.remote.did, "owner sign-in for a group: {e} {:?}", q.error_description);
+            let why = if e == "access_denied" { "error=Cancelled" } else { "error=SignInFailed" };
+            return super::groups_links::back_to_page(p, why);
+        }
         return back(&app, &headers, &st, None).await;
     }
     if q.iss.as_deref().map(|i| i.trim_end_matches('/')) != Some(st.server.issuer.trim_end_matches('/')) {
@@ -464,24 +678,100 @@ async fn callback(State(app): AppState, headers: HeaderMap, Query(q): Query<Call
         );
     }
     let Some(code) = q.code.as_deref() else { return page(&app, StatusCode::BAD_REQUEST, EXPIRED) };
-    match redeem(&app, &st, code).await {
-        Ok(email) => {
-            remember_contact(&app, &st.remote.did, email).await;
-            back(&app, &headers, &st, Some(&st.remote)).await
-        }
+    let mut tok = match exchange(&app, &st, code).await {
+        Ok(t) => t,
         Err(e) => {
             tracing::info!(did = %st.remote.did, "owner sign-in: {e}");
-            page(&app, StatusCode::BAD_GATEWAY, &format!("Signing in at {host} didn't work. Please try again."))
+            if let Some(p) = &st.purpose {
+                return super::groups_links::back_to_page(p, "error=SignInFailed");
+            }
+            return page(
+                &app,
+                StatusCode::BAD_GATEWAY,
+                &format!("Signing in at {host} didn't work. Please try again."),
+            );
+        }
+    };
+    // a group's join link or leaving: acting with the token comes first (the
+    // write at their server awaited), its revocation after, whatever came of it
+    if let Some(p) = &st.purpose {
+        let device = st.device_id.clone();
+        let r = super::groups_links::signed_in_elsewhere(&app, &st.remote, &device, p, &mut tok).await;
+        tok.revoke(&app).await;
+        return r;
+    }
+    let email = tok.email(&app).await;
+    tok.revoke(&app).await;
+    remember_contact(&app, &st.remote.did, email).await;
+    back(&app, &headers, &st, Some(&st.remote)).await
+}
+
+/// An access token at the person's own server, for the rest of one
+/// callback: revoked before it ends.
+pub(super) struct RemoteToken {
+    did: String,
+    pds: String,
+    client_id: String,
+    revoke: Option<String>,
+    sk: SigningKey,
+    /// The authorization server's DPoP nonce, and the resource server's.
+    nonce: Option<String>,
+    rs_nonce: Option<String>,
+    access: String,
+}
+
+impl RemoteToken {
+    /// Whose it is.
+    pub(super) fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// A call at the person's PDS with the token: (status, body).
+    pub(super) async fn xrpc(&mut self, app: &App, nsid: &str, body: Option<&J>) -> Result<(u16, J), String> {
+        let url = format!("{}/xrpc/{nsid}", self.pds);
+        let (method, body) = match body {
+            Some(j) => (reqwest::Method::POST, Body::Json(j)),
+            None => (reqwest::Method::GET, Body::None),
+        };
+        dpop_send(app, &self.sk, &mut self.rs_nonce, method, &url, body, Some(&self.access)).await
+    }
+
+    /// The account's confirmed email, from `getSession`.
+    async fn email(&mut self, app: &App) -> Option<String> {
+        let did = self.did.clone();
+        match self.xrpc(app, "com.atproto.server.getSession", None).await {
+            Ok((200, s)) if s["did"].as_str() == Some(did.as_str()) && s["emailConfirmed"] == json!(true) => {
+                s["email"].as_str().filter(|e| super::server::valid_email(e)).map(String::from)
+            }
+            Ok((st_, s)) => {
+                tracing::info!(%did, "owner sign-in: getSession {st_}: no confirmed email ({})", s["error"]);
+                None
+            }
+            Err(e) => {
+                tracing::info!(%did, "owner sign-in: getSession: {e}");
+                None
+            }
+        }
+    }
+
+    /// Revokes it at the authorization server, if it has a revocation endpoint.
+    async fn revoke(&mut self, app: &App) {
+        let Some(rv) = self.revoke.clone() else { return };
+        let form = [("token", self.access.as_str()), ("client_id", self.client_id.as_str())];
+        match dpop_send(app, &self.sk, &mut self.nonce, reqwest::Method::POST, &rv, Body::Form(&form), None).await {
+            Ok((200..=299, _)) => {}
+            Ok((st, b)) => tracing::info!(did = %self.did, %st, "owner sign-in: revoking the token: {b}"),
+            Err(e) => tracing::info!(did = %self.did, "owner sign-in: revoking the token: {e}"),
         }
     }
 }
 
-/// The code for a token (whose `sub` must be the DID it started with), the
-/// account's confirmed email, then the token revoked. Nothing is kept.
-async fn redeem(app: &App, st: &OwnerState, code: &str) -> Result<Option<String>, String> {
+/// The code for a token, whose `sub` must be the DID it started with.
+async fn exchange(app: &App, st: &OwnerState, code: &str) -> Result<RemoteToken, String> {
     let sk = key_of(&st.dpop_key).ok_or("bad state")?;
     let mut nonce = st.nonce.clone();
-    let (cid, cb) = (client_id(app), callback_url(app));
+    let cid = st.client_id.clone().unwrap_or_else(|| client_id(app));
+    let cb = callback_url(app);
     let form = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -490,37 +780,27 @@ async fn redeem(app: &App, st: &OwnerState, code: &str) -> Result<Option<String>
         ("code_verifier", st.verifier.as_str()),
     ];
     let (status, tok) =
-        dpop_send(app, &sk, &mut nonce, reqwest::Method::POST, &st.server.token, Some(&form), None).await?;
+        dpop_send(app, &sk, &mut nonce, reqwest::Method::POST, &st.server.token, Body::Form(&form), None).await?;
     if status != 200 {
         return Err(format!("token endpoint answered {status}: {tok}"));
     }
+    let access = tok["access_token"].as_str().ok_or("no access token")?.to_string();
+    let mut t = RemoteToken {
+        did: st.remote.did.clone(),
+        pds: st.remote.pds.clone(),
+        client_id: cid,
+        revoke: st.server.revoke.clone(),
+        sk,
+        nonce,
+        rs_nonce: None,
+        access,
+    };
     if tok["sub"].as_str() != Some(st.remote.did.as_str()) {
+        // someone else's: never used, and not left live
+        t.revoke(app).await;
         return Err(format!("signed in as {}, not {}", tok["sub"], st.remote.did));
     }
-    let access = tok["access_token"].as_str().ok_or("no access token")?.to_string();
-    // the resource server keeps its own nonces
-    let mut rs_nonce = None;
-    let url = format!("{}/xrpc/com.atproto.server.getSession", st.remote.pds);
-    let email = match dpop_send(app, &sk, &mut rs_nonce, reqwest::Method::GET, &url, None, Some(&access)).await {
-        Ok((200, s)) if s["did"].as_str() == Some(st.remote.did.as_str()) && s["emailConfirmed"] == json!(true) => {
-            s["email"].as_str().filter(|e| super::server::valid_email(e)).map(String::from)
-        }
-        Ok((st_, s)) => {
-            tracing::info!(did = %st.remote.did, "owner sign-in: getSession {st_}: no confirmed email ({})", s["error"]);
-            None
-        }
-        Err(e) => {
-            tracing::info!(did = %st.remote.did, "owner sign-in: getSession: {e}");
-            None
-        }
-    };
-    if let Some(rv) = &st.server.revoke {
-        let form = [("token", access.as_str()), ("client_id", cid.as_str())];
-        if let Err(e) = dpop_send(app, &sk, &mut nonce, reqwest::Method::POST, rv, Some(&form), None).await {
-            tracing::info!(did = %st.remote.did, "owner sign-in: revoking the token: {e}");
-        }
-    }
-    Ok(email)
+    Ok(t)
 }
 
 /// Only for a DID that controls accounts here: nobody else's address is kept.
@@ -584,23 +864,58 @@ const OWNER_TOKEN_PREFIX: &str = "vlown.";
 #[derive(Deserialize)]
 struct StartQ {
     identifier: String,
+    /// `join` (with `group` and `code`) or `leave` (with `group`): a
+    /// group's page (`--groups`); absent: the account page.
+    #[serde(default)]
+    purpose: Option<String>,
+    #[serde(default)]
+    group: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 /// The account page's "Continue at <server>": the same sign-in, back to the
-/// account page instead of an OAuth request.
+/// account page instead of an OAuth request. With a `purpose`, a group's
+/// join or leave page's: back there.
 async fn start_for_account(State(app): AppState, headers: HeaderMap, Query(q): Query<StartQ>) -> Response {
     use crate::ratelimit as rl;
     if rl::check_ip(&[&rl::GLOBAL_IP, &rl::OAUTH_SIGN_IN_IP], 1).is_err() {
         return page(&app, StatusCode::TOO_MANY_REQUESTS, "Too many sign-in attempts. Please try again later.");
     }
+    let purpose = match (q.purpose.as_deref(), q.group, q.code) {
+        (None, _, _) => None,
+        _ if !app.config.groups => return StatusCode::NOT_FOUND.into_response(),
+        (Some("join"), Some(group), Some(code)) => {
+            let Some(code) = crate::groups::links::normalize_code(&code) else {
+                return super::groups_links::back_to_page(&Purpose::Join { group, code }, "error=JoinLinkNotFound");
+            };
+            let p = Purpose::Join { group, code };
+            // a link that won't let anyone in sends nobody off to sign in
+            if let Err(e) = super::groups_links::live_link(&app, &p).await {
+                return super::groups_links::back_to_page(&p, &format!("error={}", ou::encode_uri_component(&e)));
+            }
+            Some(p)
+        }
+        (Some("leave"), Some(group), _) => {
+            let p = Purpose::Leave { group };
+            if let Err(e) = crate::groups::join::require(&app, p.group()).await {
+                return super::groups_links::back_to_page(&p, &format!("error={}", ou::encode_uri_component(&e.error)));
+            }
+            Some(p)
+        }
+        _ => return page(&app, StatusCode::BAD_REQUEST, "This link is incomplete."),
+    };
     let Some(remote) = remote_of(&app, &q.identifier).await else {
-        return super::oauth::redirect_to("/account");
+        return match &purpose {
+            Some(p) => super::groups_links::back_to_page(p, "error=NotElsewhere"),
+            None => super::oauth::redirect_to("/account"),
+        };
     };
     let (device, new_cookie) = match super::oauth::device_for(&app, &headers).await {
         Ok(d) => d,
         Err(e) => return page(&app, e.status, &e.description),
     };
-    start(&app, &device, new_cookie, None, remote).await
+    start(&app, &device, new_cookie, None, remote, purpose).await
 }
 
 async fn back_to_account_page(app: &App, headers: &HeaderMap, remote: Option<&Remote>) -> Response {
@@ -687,4 +1002,78 @@ async fn create_owner_session(State(app): AppState, headers: HeaderMap) -> XResu
         "refreshJwt": "",
         "remoteOwner": true,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::model::CONFIRMATION;
+    use crate::oauth::scopes::{Permission, SpaceAccess, SpaceTarget};
+
+    #[test]
+    fn group_scopes_are_canonical_and_narrow() {
+        let g = "did:plc:group";
+        let t = SpaceTarget { space_type: "org.atgrp.members", authority: g, skey: "self" };
+        let w = |a| SpaceAccess::Write(a, CONFIRMATION);
+        for (join, allowed) in [(true, &["create", "update"][..]), (false, &["delete"][..])] {
+            let s = confirmation_scope(g, join);
+            let Some(Permission::Space(p)) = Permission::parse(&s) else { panic!("{s}") };
+            assert_eq!(Permission::Space(p.clone()).to_scope_string(), s);
+            // the group's client declares it word for word
+            assert!(Client::Group(g.into()).declared().split(' ').any(|d| d == s));
+            for a in ["create", "update", "delete"] {
+                assert_eq!(p.matches(&t, w(a)), allowed.contains(&a), "{s} {a}");
+                assert!(!p.matches(&t, SpaceAccess::Write(a, "org.atgrp.membership")));
+            }
+            assert!(!p.matches(&t, SpaceAccess::Read));
+            assert!(!p.matches(&SpaceTarget { skey: "other", ..t }, w(allowed[0])));
+            assert!(!p.matches(&SpaceTarget { authority: "did:plc:other", ..t }, w(allowed[0])));
+            assert!(!p.matches(&SpaceTarget { space_type: "org.atgrp.meta", ..t }, w(allowed[0])));
+        }
+    }
+
+    #[test]
+    fn each_sign_in_asks_for_less_as_a_client_declaring_it() {
+        let join = Purpose::Join { group: "did:plc:group".into(), code: "x".into() };
+        let leave = Purpose::Leave { group: "did:plc:group".into() };
+        for p in [None, Some(&join), Some(&leave)] {
+            for (c, scope) in Purpose::attempts(p) {
+                let declared = c.declared();
+                for s in scope.split(' ') {
+                    assert!(declared.split(' ').any(|d| d == s), "{c:?} doesn't declare {s}");
+                }
+            }
+        }
+        // the owner's sign-in is as it was
+        assert_eq!(
+            Purpose::attempts(None),
+            [(Client::Owner, SCOPE.to_string()), (Client::Owner, SCOPE_FALLBACK.to_string())]
+        );
+        let a = Purpose::attempts(Some(&join));
+        assert_eq!(a[0].0, Client::Group("did:plc:group".into()));
+        assert_eq!(a[0].1, format!("atproto {}", confirmation_scope("did:plc:group", true)));
+        assert_eq!(a[1], (Client::Basic, "atproto".to_string()));
+        assert_eq!(
+            Purpose::attempts(Some(&leave))[0].1,
+            format!("atproto {}", confirmation_scope("did:plc:group", false))
+        );
+        // an owner's sign-in asks again only for a refused scope; a group's for any refusal
+        let b = |e: &str| json!({ "error": e });
+        assert!(refused_for_scope(false, 400, &b("invalid_scope")));
+        assert!(!refused_for_scope(false, 400, &b("invalid_client_metadata")));
+        assert!(refused_for_scope(true, 400, &b("invalid_client_metadata")));
+        assert!(refused_for_scope(true, 400, &b("invalid_scope")));
+        assert!(!refused_for_scope(true, 503, &b("server_error")));
+    }
+
+    #[test]
+    fn a_join_code_is_sealed_in_the_state() {
+        let key = [7u8; 32];
+        let p = Purpose::Join { group: "did:plc:group".into(), code: "abcdefghijklmnop".into() };
+        let sealed = p.clone().sealed_with(&key, "state1", false).unwrap();
+        assert!(!serde_json::to_string(&sealed).unwrap().contains("abcdefghijklmnop"));
+        assert_eq!(sealed.clone().sealed_with(&key, "state1", true), Some(p.clone()));
+        assert_ne!(sealed.clone().sealed_with(&key, "state2", true), Some(p.clone()));
+        assert_ne!(sealed.sealed_with(&[8u8; 32], "state1", true), Some(p));
+    }
 }

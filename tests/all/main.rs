@@ -80,6 +80,7 @@ mod groups_acting;
 mod groups_join;
 mod groups_lifecycle;
 mod groups_links;
+mod groups_links_remote;
 mod groups_member;
 mod groups_mod;
 mod groups_sessions;

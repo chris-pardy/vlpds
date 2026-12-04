@@ -423,6 +423,8 @@ async fn get_group(State(app): AppState, Auth(creds): Auth, Query(q): Query<Grou
     if reads_members {
         out["roles"] = json!(view.roles.values().map(|r| role_json(&q.group, r)).collect::<Vec<_>>());
         let mut members = Vec::new();
+        // whose confirmation the group has heard of
+        let confirmed = view.writers_with_records(&members_space(&q.group)).await?;
         let rows: Vec<(String, Membership)> = view
             .records_in(&members_space(&q.group), MEMBERSHIP)
             .await?
@@ -432,7 +434,10 @@ async fn get_group(State(app): AppState, Auth(creds): Auth, Query(q): Query<Grou
             .collect();
         let dids: Vec<String> = rows.iter().map(|(d, _)| d.clone()).collect();
         for ((did, m), handle) in rows.into_iter().zip(handles_of(&app, &dids).await) {
-            members.push(json!({"did": did, "handle": handle, "roles": m.roles, "createdAt": m.created_at}));
+            let c = confirmed.contains(&did);
+            members.push(
+                json!({"did": did, "handle": handle, "roles": m.roles, "createdAt": m.created_at, "confirmed": c}),
+            );
         }
         out["members"] = json!(members);
         out["permissionSets"] = json!(permission_sets());

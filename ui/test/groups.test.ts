@@ -4,11 +4,14 @@ import {
   appealable,
   appPasswordAccess,
   assigns,
+  elsewhereOutcome,
+  elsewhereUrl,
   eventText,
   expiryIn,
   inviteKey,
   joinPath,
   joinPolicyLabel,
+  leavePath,
   linkStateLabel,
   parseTags,
   permissionLabel,
@@ -137,4 +140,23 @@ test('the moderation queue names its subjects and takes tags as typed', () => {
   assert.equal(subjectLabel({ subject: 'at://did:plc:a/org.example.thing/3k' }), 'A record by did:plc:a')
   assert.deepEqual(parseTags('spam, bot  spam'), { tags: ['spam', 'bot'], bad: [] })
   assert.deepEqual(parseTags('Spam,ok-tag,x1'), { tags: ['ok-tag'], bad: ['Spam', 'x1'] })
+})
+
+test('joining and leaving from another server', () => {
+  assert.equal(leavePath('did:plc:g'), '/groups/leave/did%3Aplc%3Ag')
+  assert.equal(
+    elsewhereUrl(' @alice.bsky.social ', { purpose: 'join', group: 'did:plc:g', code: 'abcd-efgh-ijkl-mnop' }),
+    '/oauth/owner/start?identifier=alice.bsky.social&purpose=join&group=did%3Aplc%3Ag&code=abcd-efgh-ijkl-mnop',
+  )
+  assert.equal(elsewhereUrl('did:plc:a', { purpose: 'leave', group: 'did:plc:g' }), '/oauth/owner/start?identifier=did%3Aplc%3Aa&purpose=leave&group=did%3Aplc%3Ag')
+  const o = (s: string) => elsewhereOutcome(new URLSearchParams(s))
+  assert.equal(o(''), undefined)
+  assert.deepEqual(o('joined=1'), { kind: 'ok', text: "You're in.", unconfirmed: false })
+  assert.equal(o('joined=1&unconfirmed=1')?.unconfirmed, true)
+  assert.equal(o('left=1')?.kind, 'ok')
+  assert.equal(o('left=1&kept=1')?.kind, 'warn')
+  assert.equal(o('error=JoinLinkUsedUp')?.text, 'This link has already let in as many people as it may.')
+  assert.equal(o('error=Cancelled')?.kind, 'err')
+  for (const e of ['ServerUnreachable', 'SignInRefused', 'SignInFailed']) assert.doesNotMatch(o(`error=${e}`)!.text, new RegExp(e))
+  assert.match(o('error=Whatever')!.text, /Whatever/)
 })

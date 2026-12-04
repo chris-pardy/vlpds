@@ -601,6 +601,11 @@ function Members({ g, reload }: { g: Group; reload: () => void }) {
                 <tr key={m.did}>
                   <td className="break">
                     <Person p={m} />
+                    {m.confirmed === false && (
+                      <span className="pill" title="The group hasn't heard of their confirmation, the record on their side that says they joined. Apps may leave them out of the member list.">
+                        unconfirmed
+                      </span>
+                    )}
                   </td>
                   <td>
                     <RolePills ids={m.roles} roles={g.roles} />
