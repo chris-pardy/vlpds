@@ -286,6 +286,23 @@ pub struct Session {
     /// refresh) or (a member hosted here) their credential epoch changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
+    /// `--oauth-delegation`: another client's session shared a part of its
+    /// access with this one (src/xrpc/oauth_delegation.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegated_from: Option<DelegatedFrom>,
+}
+
+/// Where a delegated session came from. It has its own lifetime and
+/// refresh, so it outlives the other session's natural end, but not its
+/// revocation ([`revoke_session`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DelegatedFrom {
+    pub session_id: String,
+    pub client_id: String,
+    /// That session's token scope when it shared: this one's never grows
+    /// past it, whatever a refresh rebuilds.
+    pub ceiling: String,
 }
 
 pub fn session_key(id: &str) -> String {
@@ -326,6 +343,20 @@ pub async fn put_session_if(app: &App, s: &Session, guard: SessionGuard) -> Resu
 
 pub async fn delete_session(app: &App, did: &str, id: &str) -> Result<(), OAuthError> {
     put::<Session>(app, did, &session_key(id), None).await
+}
+
+/// A revocation (by the account, its client, or a replayed token): the
+/// session and every session it shared access with. The session goes
+/// first, so a delegation redeemed meanwhile sees it gone
+/// (`xrpc::oauth_delegation`'s second look) even if the scan here misses it.
+pub async fn revoke_session(app: &App, did: &str, id: &str) -> Result<(), OAuthError> {
+    delete_session(app, did, id).await?;
+    for s in list_sessions(app, did).await? {
+        if s.delegated_from.as_ref().is_some_and(|d| d.session_id == id) {
+            delete_session(app, did, &s.id).await?;
+        }
+    }
+    Ok(())
 }
 
 pub async fn list_sessions(app: &App, did: &str) -> Result<Vec<Session>, OAuthError> {
@@ -383,6 +414,49 @@ impl ParsedRefresh {
     pub fn authentic(&self, key: &[u8; 32], s: &Session) -> bool {
         crate::auth::ct_eq(&refresh_mac(key, s, self.generation), &self.mac)
     }
+}
+
+/// `--oauth-delegation`: a one-time code for `client_id`, minted by
+/// session `session_id`, redeemable for a session of `client_id`'s own.
+/// `{did}` / `oauth/dlg/{id}`; a redeemed one stays as a tombstone until it
+/// expires, so a second use ends what the first made.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Delegation {
+    pub session_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub code_hash: String,
+    pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed: Option<String>,
+}
+
+fn delegation_key(id: &str) -> String {
+    format!("oauth/dlg/{id}")
+}
+
+/// `dlg-{b64u(did)}.{id}.{secret}`: routed by the DID like a refresh token.
+pub fn new_delegation_code(did: &str) -> (String, String) {
+    let id = random_id("dlg-", 16);
+    (id.clone(), format!("dlg-{}.{}.{}", b64u(did.as_bytes()), id, random_id("", 32)))
+}
+
+/// (did, id)
+pub fn parse_delegation_code(code: &str) -> Option<(String, String)> {
+    let mut it = code.strip_prefix("dlg-")?.split('.');
+    let did = String::from_utf8(b64u_decode(it.next()?)?).ok()?;
+    let id = it.next()?.to_string();
+    it.next()?;
+    (it.next().is_none() && did.starts_with("did:") && valid_id(&id, "dlg-")).then_some((did, id))
+}
+
+pub async fn get_delegation(app: &App, did: &str, id: &str) -> Result<Option<Delegation>, OAuthError> {
+    get(app, did, &delegation_key(id)).await
+}
+
+pub async fn put_delegation(app: &App, did: &str, id: &str, d: Option<&Delegation>) -> Result<(), OAuthError> {
+    put(app, did, &delegation_key(id), d).await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -568,6 +642,7 @@ mod tests {
             controller: None,
             controller_epoch: String::new(),
             member: None,
+            delegated_from: None,
         };
 
         let key = [7u8; 32];

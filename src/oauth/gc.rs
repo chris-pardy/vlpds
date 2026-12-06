@@ -12,7 +12,7 @@
 use super::client::{
     ClientAuth, REFRESH_LIFETIME, REFRESH_LIFETIME_EXTENDED, SESSION_LIFETIME, SESSION_LIFETIME_EXTENDED,
 };
-use super::store::{self, Device, RequestData, Session};
+use super::store::{self, Delegation, Device, RequestData, Session};
 use super::{OAuthError, AUTHENTICATION_MAX_AGE, CODE_CHALLENGE_REPLAY_TIMEFRAME};
 use crate::xrpc::App;
 use serde_json::Value as J;
@@ -35,6 +35,7 @@ enum Kind {
     CodeChallenge,
     Device,
     Session,
+    Delegation,
     Replay,
     Revocation,
     Trust,
@@ -55,6 +56,8 @@ fn classify(routing: &str, name: &str) -> Option<Kind> {
         Some(Kind::Device)
     } else if routing.starts_with("did:") && name.starts_with("oauth/ses/") {
         Some(Kind::Session)
+    } else if routing.starts_with("did:") && name.starts_with("oauth/dlg/") {
+        Some(Kind::Delegation)
     } else if name.starts_with(super::util::REPLAY_ROW) {
         Some(Kind::Replay)
     } else if crate::xrpc::revocation_expired(routing, name, b"", 0).is_some() {
@@ -95,6 +98,14 @@ fn expired(kind: Kind, routing: &str, name: &str, val: &[u8], now: i64) -> bool 
             .map(|d| now - d.last_seen_at > AUTHENTICATION_MAX_AGE && now > d.trusted_until)
             .unwrap_or(true),
         Kind::Session => serde_json::from_slice::<Session>(val).map(|s| session_expired(&s, now)).unwrap_or(true),
+        // a redeemed code is kept as long as a consumed request, for reuse
+        // detection
+        Kind::Delegation => serde_json::from_slice::<Delegation>(val)
+            .map(|d| match d.redeemed {
+                Some(_) => now > d.expires_at + CONSUMED_REQUEST_RETENTION,
+                None => now > d.expires_at,
+            })
+            .unwrap_or(true),
         // a day's count, kept through the next
         Kind::SignupCount => {
             routing.rsplit(':').next().and_then(|d| d.parse::<i64>().ok()).is_none_or(|d| d + 2 <= now / 86_400)
@@ -114,6 +125,7 @@ fn lock_key(kind: Kind, routing: &str, name: &str) -> String {
     match kind {
         Kind::Request => format!("req:{}", routing.trim_start_matches("oauth:req:")),
         Kind::Session => format!("ses:{}", name.trim_start_matches("oauth/ses/")),
+        Kind::Delegation => format!("dlg:{}", name.trim_start_matches("oauth/dlg/")),
         Kind::CodeChallenge
         | Kind::Device
         | Kind::Replay
@@ -242,6 +254,7 @@ mod tests {
         assert_eq!(classify("oauth:dev:dev-x", "oauth/dev"), Some(Kind::Device));
         assert_eq!(classify("did:plc:x", "oauth/ses/ses-1"), Some(Kind::Session));
         assert_eq!(classify("did:plc:x", "oauth/authz/h"), None);
+        assert_eq!(classify("did:plc:x", "oauth/dlg/dlg-1"), Some(Kind::Delegation));
         assert_eq!(classify("oauth:lex:com.example.x", "oauth/lex"), None);
         assert_eq!(classify("_reserved:x", "key"), None);
         assert_eq!(classify("did:plc:x", "oauth/replay/abc"), Some(Kind::Replay));
@@ -256,6 +269,7 @@ mod tests {
         assert_eq!(classify("fedsignup:google:20000", "fedsignup/n"), Some(Kind::SignupCount));
         assert_eq!(lock_key(Kind::Request, "oauth:req:req-1", "oauth/req"), "req:req-1");
         assert_eq!(lock_key(Kind::Session, "did:plc:x", "oauth/ses/ses-1"), "ses:ses-1");
+        assert_eq!(lock_key(Kind::Delegation, "did:plc:x", "oauth/dlg/dlg-1"), "dlg:dlg-1");
     }
 
     #[test]
@@ -300,6 +314,7 @@ mod tests {
             controller: None,
             controller_epoch: String::new(),
             member: None,
+            delegated_from: None,
         };
 
         assert!(!session_expired(&s, now));

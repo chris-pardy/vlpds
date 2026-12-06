@@ -151,6 +151,29 @@ They start closed, except a group with a warning (full access, private messages,
 every space), which starts open. A permission set keeps one checkbox, since it's granted or refused
 whole. "Show requested scopes" at the bottom shows the raw scope string.
 
+### Sharing access with another app
+
+With `--oauth-delegation` (`VLPDS_OAUTH_DELEGATION`), an app can give another app part of its
+access to an account. The other app gets a session of its own, with its own lifetime and refresh,
+and never holds the first app's tokens. The first app has to ask for `transition:delegate` when it
+signs in. On the consent screen that's the "Share with other apps" row, which the user can untick.
+It's RFC 8693 token exchange at `/oauth/token` (grant type
+`urn:ietf:params:oauth:grant-type:token-exchange`), in two steps:
+
+```steps
+- title: The first app asks for a code
+  body: "It posts its access token as `subject_token` (`subject_token_type` `urn:ietf:params:oauth:token-type:access_token`), the other app's `client_id` as `audience`, and the `scope` it asks to share. It authenticates as usual, with a DPoP proof by the token's key. What's shared is the intersection of three scopes: what the first app's token grants, what the other app declares in its client metadata, and what was asked for. Each is taken as concrete permissions, with `include:` sets expanded. A scope asked for is narrowed to fit (`repo:*` against a grant of `repo:com.example.save` shares `repo:com.example.save`) or left out, never refused, and the answer's `scope` says what was shared. `atproto` has to be in all three. `transition:delegate` is never shared, so a shared session can't share again. The answer's `access_token` is a one-time code (`issued_token_type` `urn:vlpds:params:oauth:token-type:delegation_code`, `token_type` `N_A`) that's good for 5 min."
+- title: The other app redeems it
+  body: "The first app hands the code over however the two apps talk. The other app posts it as `subject_token` (`subject_token_type` the delegation code type) with its own client authentication and its own DPoP key. It gets an ordinary token response for its own `client_id`: an access token, a refresh token if its metadata lists the `refresh_token` grant, and the session and refresh lifetimes of its client type. A code works once, for the app it names. A second use ends the session the first one made."
+- title: The shared session from then on
+  body: "It acts as the same account, with the same sign-in behind it: a character's controller, a group's member and the passkey that signed in are all checked again at each refresh. Its scope can never grow past the first app's at the time it shared. It outlives the first app's session if that one just expires. But revoking the first app's session (from the account page, `/oauth/revoke`, or a replayed token) ends every session it shared too."
+```
+
+`vlpds.oauth.listSessions` shows a shared session with `delegatedBy` (the sharing app's
+`clientId`, `name` and `sessionId`), and the account can end it on its own. Without the flag,
+`transition:delegate` is an unknown scope (left out of a grant, like any other) and the grant type
+is unsupported.
+
 ## Second factors
 
 ```diagram
@@ -600,6 +623,10 @@ edges:
   deletion and removing a passkey with "Sign out everywhere". It deletes every legacy and OAuth session and every trusted browser, and replaces the
   credential epoch, in one write. Its row
   is kept for the refresh-token lifetime (90 d), so a session that somehow survived still fails.
+- Shared sessions ([Sharing access with another app](#sharing-access-with-another-app)). Revoking a
+  session also revokes the sessions it shared, in the same call. A shared session that's redeemed while
+  the revocation runs checks the sharing session again once it's written, and removes itself if that
+  session is gone.
 - Cleanup. A per-node sweep runs every 60 s. It deletes expired OAuth rows (requests, codes, sessions past
   their lifetime, devices unused for 7 d and not trusted), expired trusted browsers, and revocation rows once
   every token they cover has expired. Each

@@ -945,7 +945,7 @@ async fn revoke_session(State(app): AppState, Auth(creds): Auth, Json(inp): Json
             .await
             .map_err(|e| XrpcError::internal(e.description))?;
         whose(s.as_ref().and_then(|s| s.member.as_deref()))?;
-        crate::oauth::store::delete_session(&app, &inp.group, id)
+        crate::oauth::store::revoke_session(&app, &inp.group, id)
             .await
             .map_err(|e| XrpcError::internal(e.description))?;
     } else if let Some(family) = inp.id.strip_prefix("legacy:") {

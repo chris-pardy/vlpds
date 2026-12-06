@@ -2124,6 +2124,9 @@ async fn loopback_clients_work_and_metadata_fetches_are_guarded_outside_dev_mode
 #[path = "ref_oauth.rs"]
 mod ref_oauth;
 
+#[path = "oauth_delegation.rs"]
+mod oauth_delegation;
+
 /// A new pushed request in browser `b`, signed in with the password only:
 /// the page that follows.
 pub(crate) async fn password_step(s: &Srv, b: &mut Browser, f: &Flow<'_>, acct: &Account) -> String {

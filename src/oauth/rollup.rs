@@ -156,6 +156,8 @@ enum Kind {
     Email,
     Generic,
     Messages,
+    /// `transition:delegate` (`--oauth-delegation`).
+    Delegate,
     AnyApp,
     AnyRequest,
     Several,
@@ -177,6 +179,7 @@ impl Kind {
             Kind::Email => "email".into(),
             Kind::Generic => "generic".into(),
             Kind::Messages => "messages".into(),
+            Kind::Delegate => "delegate".into(),
             Kind::AnyApp => "any-app".into(),
             Kind::AnyRequest => "any-request".into(),
             Kind::Several => "several".into(),
@@ -200,6 +203,7 @@ impl Kind {
             Kind::Email => 4,
             Kind::Generic => 5,
             Kind::Messages => 6,
+            Kind::Delegate => 6,
             Kind::AnyApp => 7,
             Kind::AnyRequest => 8,
             Kind::Space(_) => 9,
@@ -277,6 +281,7 @@ fn scope_kind(s: &str, groups: &[String]) -> Kind {
         "transition:generic" => Kind::Generic,
         "transition:chat.bsky" => Kind::Messages,
         "transition:email" => Kind::Email,
+        super::scopes::DELEGATE_SCOPE => Kind::Delegate,
         _ => match (Permission::parse(s), IncludeScope::parse(s)) {
             (Some(p), _) => permission_kind(&p, groups),
             (None, Some(inc)) => Kind::Ns(set_group(&inc.nsid)),
@@ -1252,6 +1257,19 @@ fn build(a: Acc, names: &SpaceNames, spaces: bool, own: bool) -> (Row, bool) {
             let mut row = fixed_row(key.clone(), nsid, Tier::AsYou, "Contents unavailable".into(), vec![]);
             row.checked = false;
             row.sets = a.sets.iter().map(|(inc, _)| set_info(inc, None, spaces)).collect();
+            row
+        }
+        Kind::Delegate => {
+            let mut row = fixed_row(
+                key,
+                "Share with other apps",
+                Tier::AsYou,
+                "Give other apps part of what you allow here, each as a session of its own that you can end on its \
+                 own"
+                .into(),
+                vec![],
+            );
+            row.chip = "Shares access".into();
             row
         }
         Kind::Other => fixed_row(key, "Other", Tier::AsYou, a.scopes.join(" · "), vec![]),

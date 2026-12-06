@@ -126,6 +126,11 @@ pub struct Config {
     /// After an OAuth sign-up, offer a recovery key made in the browser
     /// before consent (src/xrpc/oauth.rs `recovery_key_step`).
     pub signup_recovery_key: bool,
+    /// OAuth delegation: a session granted `transition:delegate` may share
+    /// a part of its access with another client, as a session of that
+    /// client's own (RFC 8693 token exchange at `/oauth/token`,
+    /// src/xrpc/oauth_delegation.rs).
+    pub oauth_delegation: bool,
     /// Accounts are created only once their email is confirmed (pending
     /// sign-ups, src/xrpc/pending_signup.rs); plain createAccount sign-ups
     /// are refused.
@@ -362,6 +367,7 @@ impl Default for Config {
             confirm_signup: false,
             signup_methods: false,
             signup_recovery_key: false,
+            oauth_delegation: false,
             require_email_confirmation: false,
             controlled_accounts: false,
             controlled_accounts_per_controller: 50,

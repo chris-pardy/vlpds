@@ -799,7 +799,7 @@ async fn revoke_sessions(
             }
             for id in ids {
                 if let Some(sid) = id.strip_prefix("oauth:") {
-                    crate::oauth::store::delete_session(&app, did, sid)
+                    crate::oauth::store::revoke_session(&app, did, sid)
                         .await
                         .map_err(|e| XrpcError::internal(e.description))?;
                     oauth += 1;

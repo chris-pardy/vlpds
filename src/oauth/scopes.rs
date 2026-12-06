@@ -7,6 +7,12 @@ use serde_json::Value as J;
 
 const STATIC_SCOPES: [&str; 4] = ["atproto", "transition:email", "transition:generic", "transition:chat.bsky"];
 
+/// `--oauth-delegation`: the session may share a part of its access with
+/// another client, as a session of that client's own
+/// (src/xrpc/oauth_delegation.rs). Not an atproto scope: without the flag
+/// it is unknown, like any other.
+pub const DELEGATE_SCOPE: &str = "transition:delegate";
+
 /// `isScopeStringFor`.
 fn is_scope_string_for(value: &str, prefix: &str) -> bool {
     if value.len() > prefix.len() {
@@ -373,6 +379,32 @@ fn matches_accept(accept: &str, mime: &str) -> bool {
     }
 }
 
+/// `x` ∩ `y` for one value where `*` is every value.
+fn meet<'a>(x: &'a str, y: &'a str) -> Option<&'a str> {
+    if x == "*" {
+        Some(y)
+    } else if y == "*" || x == y {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+/// [`meet`] of every pair, each once.
+fn meet_lists(xs: &[String], ys: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for x in xs {
+        for y in ys {
+            if let Some(m) = meet(x, y) {
+                if !out.iter().any(|o| o == m) {
+                    out.push(m.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn v_collection(v: &str) -> bool {
     v == "*" || is_nsid(v)
 }
@@ -685,6 +717,61 @@ impl SpacePermission {
                 has(action) && self.collection.as_ref().is_some_and(|c| c.iter().any(|x| x == "*" || x == coll))
             }
         }
+    }
+
+    /// What this grant and `c` both allow (both with `self` resolved), if
+    /// anything: [`ScopeSet::intersect`]. A write left with no collections
+    /// is dropped, never left bare (a bare write takes its type's declared
+    /// collections when a token is issued).
+    pub fn intersect(&self, c: &SpacePermission) -> Option<SpacePermission> {
+        let space_type = meet(&self.space_type, &c.space_type)?.to_string();
+        let authority = meet(&self.authority, &c.authority)?.to_string();
+        let skey = meet(&self.skey, &c.skey)?.to_string();
+        let collection = match (&c.collection, &self.collection) {
+            (Some(a), Some(b)) => Some(meet_lists(a, b)).filter(|x| !x.is_empty()),
+            _ => None,
+        };
+        let mut action: Vec<String> = Vec::new();
+        for a in &c.action {
+            for b in &self.action {
+                let m = match (a.as_str(), b.as_str()) {
+                    (x, y) if x == y => x,
+                    ("read", "read_self") | ("read_self", "read") => "read_self",
+                    _ => continue,
+                };
+                let writes = REPO_ACTIONS.contains(&m);
+                if (!writes || collection.is_some()) && !action.iter().any(|x| x == m) {
+                    action.push(m.to_string());
+                }
+            }
+        }
+        let manage = match (&c.manage, &self.manage) {
+            (Some(a), Some(b)) => Some(meet_lists(a, b)).filter(|x| !x.is_empty()),
+            _ => None,
+        };
+        // an empty action list would read back as the defaults
+        if action.is_empty() {
+            return None;
+        }
+        let collection = collection.filter(|_| action.iter().any(|a| REPO_ACTIONS.contains(&a.as_str())));
+        Some(SpacePermission { space_type, authority, skey, collection, action, manage })
+    }
+
+    /// Whether this grant allows everything `c` does (both with `self`
+    /// resolved): [`ScopeSet::covers`].
+    pub fn covers(&self, c: &SpacePermission) -> bool {
+        let dim = |q: &str, x: &str| q == "*" || q == x;
+        let has = |a: &str| self.action.iter().any(|x| x == a);
+        let colls = |cs: &Option<Vec<String>>| match (cs, &self.collection) {
+            (Some(cs), Some(qs)) => cs.iter().all(|x| qs.iter().any(|q| q == "*" || q == x)),
+            _ => false,
+        };
+        dim(&self.space_type, &c.space_type)
+            && dim(&self.authority, &c.authority)
+            && dim(&self.skey, &c.skey)
+            && c.action.iter().all(|a| has(a) || (a == "read_self" && has("read")))
+            && (!c.writes() || colls(&c.collection))
+            && c.manage.iter().flatten().all(|m| self.manage.iter().flatten().any(|x| x == m))
     }
 
     /// Whether the grant writes anything, so whether its collections matter.
@@ -1008,6 +1095,182 @@ impl ScopeSet {
         self.perms.iter().any(|p| matches!(p, Permission::Space(s) if s.matches(t, access)))
     }
 
+    /// The part of `scope` (one scope of a token, `include:` already
+    /// expanded) this set grants, as scopes: `scope` itself, narrower ones
+    /// (`repo:*` against `repo:x.y.z` is `repo:x.y.z`), or none. Each is
+    /// [`Self::covers`]ed by this set and covers no more than `scope`.
+    /// Only what one scope can say: `rpc:*` against `transition:generic`
+    /// alone (every method but chat) is nothing, and a space write left
+    /// without collections keeps only its reads. `include:`,
+    /// [`DELEGATE_SCOPE`] and unknown scopes are nothing.
+    pub fn intersect(&self, scope: &str) -> Vec<String> {
+        match scope {
+            "atproto" | "transition:generic" | "transition:chat.bsky" => {
+                return self.has(scope).then(|| scope.to_string()).into_iter().collect()
+            }
+            "transition:email" => {
+                return self.allows_account("email", "read").then(|| scope.to_string()).into_iter().collect()
+            }
+            _ => {}
+        }
+        let Some(p) = Permission::parse(scope) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Permission> = Vec::new();
+        match &p {
+            Permission::Repo { collection, action } => {
+                if self.generic {
+                    out.push(p.clone());
+                }
+                for q in &self.perms {
+                    if let Permission::Repo { collection: qc, action: qa } = q {
+                        let (c, a) = (meet_lists(collection, qc), meet_lists(action, qa));
+                        if !c.is_empty() && !a.is_empty() {
+                            out.push(Permission::Repo { collection: c, action: a });
+                        }
+                    }
+                }
+            }
+            Permission::Rpc { aud, lxm } => {
+                let chat = |l: &str| l.starts_with("chat.bsky.");
+                let by_transition: Vec<String> = lxm
+                    .iter()
+                    .filter(|l| match l.as_str() {
+                        "*" => self.generic && self.chat,
+                        l => (self.generic && !chat(l)) || (self.chat && chat(l)),
+                    })
+                    .cloned()
+                    .collect();
+                if !by_transition.is_empty() {
+                    out.push(Permission::Rpc { aud: aud.clone(), lxm: by_transition });
+                }
+                for q in &self.perms {
+                    if let Permission::Rpc { aud: qa, lxm: ql } = q {
+                        let l = meet_lists(lxm, ql);
+                        if let (Some(a), false) = (meet(aud, qa), l.is_empty()) {
+                            out.push(Permission::Rpc { aud: a.to_string(), lxm: l });
+                        }
+                    }
+                }
+            }
+            Permission::Blob { accept } => {
+                if self.generic {
+                    out.push(p.clone());
+                }
+                for q in &self.perms {
+                    if let Permission::Blob { accept: qa } = q {
+                        let mut a: Vec<String> = Vec::new();
+                        for x in accept {
+                            for y in qa {
+                                let m = if matches_accept(y, x) {
+                                    x
+                                } else if matches_accept(x, y) {
+                                    y
+                                } else {
+                                    continue;
+                                };
+                                if !a.contains(m) {
+                                    a.push(m.clone());
+                                }
+                            }
+                        }
+                        if !a.is_empty() {
+                            out.push(Permission::Blob { accept: a });
+                        }
+                    }
+                }
+            }
+            Permission::Account { attr, action } => {
+                let email = Permission::Account { attr: "email".into(), action: vec!["read".into()] };
+                let from_email = self.email.then_some(&email);
+                for q in self.perms.iter().chain(from_email) {
+                    if let Permission::Account { attr: qt, action: qa } = q {
+                        if qt != attr {
+                            continue;
+                        }
+                        let manage = |v: &Vec<String>| v.iter().any(|x| x == "manage");
+                        let a = if manage(qa) {
+                            action.clone()
+                        } else if manage(action) {
+                            qa.clone()
+                        } else {
+                            meet_lists(action, qa)
+                        };
+                        if !a.is_empty() {
+                            out.push(Permission::Account { attr: attr.clone(), action: a });
+                        }
+                    }
+                }
+            }
+            Permission::Identity { attr } => {
+                for q in &self.perms {
+                    if let Permission::Identity { attr: qt } = q {
+                        if let Some(a) = meet(attr, qt) {
+                            out.push(Permission::Identity { attr: a.to_string() });
+                        }
+                    }
+                }
+            }
+            Permission::Space(c) => {
+                for q in &self.perms {
+                    if let Permission::Space(q) = q {
+                        out.extend(q.intersect(c).map(Permission::Space));
+                    }
+                }
+            }
+        }
+        let mut scopes: Vec<String> = Vec::new();
+        for s in out.iter().map(Permission::to_scope_string) {
+            if !scopes.contains(&s) {
+                scopes.push(s);
+            }
+        }
+        scopes
+    }
+
+    /// Whether this set grants everything `scope` (one scope of a token,
+    /// `include:` already expanded) does: the ceiling of a delegated
+    /// session. `include:`, [`DELEGATE_SCOPE`] and unknown scopes are
+    /// never covered.
+    pub fn covers(&self, scope: &str) -> bool {
+        match scope {
+            "atproto" | "transition:generic" | "transition:chat.bsky" => return self.has(scope),
+            "transition:email" => return self.allows_account("email", "read"),
+            _ => {}
+        }
+        let Some(p) = Permission::parse(scope) else {
+            return false;
+        };
+        match &p {
+            Permission::Repo { collection, action } => {
+                collection.iter().all(|c| action.iter().all(|a| self.allows_repo(c, a)))
+            }
+            Permission::Rpc { aud, lxm } => lxm.iter().all(|l| match l.as_str() {
+                // every method, chat included: only `*` itself, or both
+                // transition scopes
+                "*" => {
+                    (self.generic && self.chat)
+                        || self.perms.iter().any(|q| {
+                            matches!(q, Permission::Rpc { aud: qa, lxm: ql }
+                                if (qa == "*" || qa == aud) && ql.iter().any(|x| x == "*"))
+                        })
+                }
+                l => self.allows_rpc(l, aud),
+            }),
+            Permission::Blob { accept } => {
+                self.generic
+                    || accept.iter().all(|a| {
+                        self.perms.iter().any(
+                            |q| matches!(q, Permission::Blob { accept: qa } if qa.iter().any(|x| matches_accept(x, a))),
+                        )
+                    })
+            }
+            Permission::Account { attr, action } => action.iter().all(|a| self.allows_account(attr, a)),
+            Permission::Identity { attr } => self.allows_identity(attr),
+            Permission::Space(c) => self.perms.iter().any(|q| matches!(q, Permission::Space(q) if q.covers(c))),
+        }
+    }
+
     /// Whether some `space:` grant could import a repo into some space
     /// (creates in every collection), before a request knows which
     /// (importRepo, ahead of its archive's metadata).
@@ -1168,6 +1431,155 @@ mod tests {
         // without aud, inheritAud is an unknown key -> dropped
         let i2 = IncludeScope::parse("include:com.example.authBasic").unwrap();
         assert_eq!(i2.to_permissions(&set, false).len(), 1);
+    }
+
+    #[test]
+    fn covers_is_a_ceiling() {
+        let generic = ScopeSet::new("atproto transition:generic");
+        for c in ["atproto", "repo:x.y.z", "repo:*", "blob:image/*", "rpc:x.y.z?aud=did:web:a.example%23svc"] {
+            assert!(generic.covers(c), "{c}");
+        }
+        for c in [
+            "transition:chat.bsky",
+            "transition:email",
+            "rpc:chat.bsky.convo.getLog?aud=*",
+            "rpc:*?aud=did:web:a.example%23svc",
+            "account:email",
+            "identity:handle",
+            "include:x.y.set",
+            DELEGATE_SCOPE,
+            "nonsense",
+        ] {
+            assert!(!generic.covers(c), "{c}");
+        }
+        assert!(ScopeSet::new("atproto transition:generic transition:chat.bsky")
+            .covers("rpc:*?aud=did:web:a.example%23svc"));
+
+        let narrow = ScopeSet::new(
+            "atproto repo:x.y.save?action=create&action=update blob:image/* rpc:x.y.get?aud=did:web:a.example%23svc \
+             account:email?action=manage identity:handle",
+        );
+        assert!(narrow.covers("repo:x.y.save?action=create"));
+        assert!(narrow.covers("repo:x.y.save?action=create&action=update"));
+        assert!(!narrow.covers("repo:x.y.save"), "delete was not granted");
+        assert!(!narrow.covers("repo:*?action=create"));
+        assert!(!narrow.covers("repo?collection=x.y.save&collection=x.y.other&action=create"));
+        assert!(narrow.covers("blob:image/png"));
+        assert!(narrow.covers("blob:image/*"));
+        assert!(!narrow.covers("blob:*/*"));
+        assert!(!narrow.covers("blob:video/mp4"));
+        assert!(narrow.covers("rpc:x.y.get?aud=did:web:a.example%23svc"));
+        assert!(!narrow.covers("rpc:x.y.get?aud=*"));
+        assert!(!narrow.covers("rpc:x.y.get?aud=did:web:b.example%23svc"));
+        assert!(narrow.covers("account:email"));
+        assert!(narrow.covers("account:email?action=manage"));
+        assert!(narrow.covers("transition:email"));
+        assert!(!narrow.covers("account:status"));
+        assert!(narrow.covers("identity:handle"));
+        assert!(!narrow.covers("identity:*"));
+        assert!(!narrow.covers("transition:generic"));
+
+        let any_aud = ScopeSet::new("atproto rpc:x.y.get?aud=*");
+        assert!(any_aud.covers("rpc:x.y.get?aud=did:web:b.example%23svc"));
+        assert!(!any_aud.covers("rpc:x.y.put?aud=did:web:b.example%23svc"));
+    }
+
+    /// `set.intersect(scope)` is `want`, and each part is within both.
+    fn meets(set: &str, scope: &str, want: &[&str]) {
+        let set = ScopeSet::new(set);
+        let got = set.intersect(scope);
+        assert_eq!(got, want, "{scope}");
+        let one = ScopeSet::new(scope);
+        for g in &got {
+            assert!(set.covers(g) && one.covers(g), "{scope}: {g} is wider than one side");
+        }
+    }
+
+    #[test]
+    fn intersect_narrows() {
+        let generic = "atproto transition:generic";
+        meets(generic, "atproto", &["atproto"]);
+        meets(generic, "repo:x.y.z?action=create", &["repo:x.y.z?action=create"]);
+        meets(generic, "blob:image/*", &["blob:image/*"]);
+        meets(generic, "rpc:x.y.get?aud=*", &["rpc:x.y.get?aud=*"]);
+        meets(generic, "rpc:chat.bsky.convo.getLog?aud=*", &[]);
+        meets(generic, "rpc:*?aud=did:web:a.example%23svc", &[]);
+        meets(generic, "transition:email", &[]);
+        meets(generic, "account:email", &[]);
+        meets(generic, DELEGATE_SCOPE, &[]);
+        meets(generic, "include:x.y.set", &[]);
+        meets(generic, "nonsense", &[]);
+        meets(
+            "atproto transition:generic transition:chat.bsky",
+            "rpc:*?aud=did:web:a.example%23svc",
+            &["rpc:*?aud=did:web:a.example%23svc"],
+        );
+
+        let narrow = "atproto repo:x.y.save?action=create&action=update blob:image/* \
+                      rpc:x.y.get?aud=did:web:a.example%23svc account:email?action=manage identity:*";
+        meets(narrow, "repo:*", &["repo:x.y.save?action=create&action=update"]);
+        meets(narrow, "repo:x.y.save?action=update&action=delete", &["repo:x.y.save?action=update"]);
+        meets(narrow, "repo:x.y.other", &[]);
+        meets(narrow, "blob:*/*", &["blob:image/*"]);
+        meets(narrow, "blob:image/png", &["blob:image/png"]);
+        meets(narrow, "blob:video/*", &[]);
+        meets(narrow, "rpc:x.y.get?aud=*", &["rpc:x.y.get?aud=did:web:a.example%23svc"]);
+        meets(narrow, "rpc:x.y.get?aud=did:web:b.example%23svc", &[]);
+        meets(narrow, "account:email?action=read", &["account:email"]);
+        meets(narrow, "transition:email", &["transition:email"]);
+        meets(narrow, "identity:handle", &["identity:handle"]);
+        meets(narrow, "transition:generic", &[]);
+        meets("atproto account:email", "account:email?action=manage", &["account:email"]);
+        meets("atproto transition:email", "account:email?action=manage", &["account:email"]);
+    }
+
+    #[test]
+    fn intersect_spaces() {
+        let set = "atproto space:x.y.room?authority=*&skey=*&collection=x.y.msg&collection=x.y.pin";
+        meets(
+            set,
+            "space:x.y.room?authority=did:plc:a&skey=k&collection=*",
+            &["space:x.y.room?authority=did:plc:a&skey=k&collection=x.y.msg&collection=x.y.pin"],
+        );
+        meets(
+            set,
+            "space:*?authority=did:plc:a&skey=k&action=read",
+            &["space:x.y.room?authority=did:plc:a&skey=k&action=read"],
+        );
+        // a write with no collection in common keeps only its reads
+        meets(
+            set,
+            "space:x.y.room?authority=did:plc:a&skey=k&collection=x.y.other",
+            &["space:x.y.room?authority=did:plc:a&skey=k&action=read"],
+        );
+        meets(set, "space:x.y.other?authority=did:plc:a&skey=k&action=read", &[]);
+        let own = "atproto space:x.y.room?authority=did:plc:a&skey=*&action=read_self";
+        meets(
+            own,
+            "space:x.y.room?authority=*&skey=k&action=read",
+            &["space:x.y.room?authority=did:plc:a&skey=k&action=read_self"],
+        );
+        meets(own, "space:x.y.room?authority=did:plc:a&skey=k&collection=x.y.msg&action=create", &[]);
+    }
+
+    #[test]
+    fn covers_spaces() {
+        let s = |x: &str| match Permission::parse(x) {
+            Some(Permission::Space(p)) => p,
+            other => panic!("{x}: {other:?}"),
+        };
+        let wide = s("space:x.y.room?authority=*&skey=*&collection=x.y.msg&collection=x.y.pin");
+        assert!(wide.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&collection=x.y.msg&action=create")));
+        assert!(wide.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&action=read")));
+        assert!(wide.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&action=read_self")));
+        assert!(!wide.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&collection=x.y.other&action=create")));
+        assert!(!wide.covers(&s("space:x.y.other?authority=did:plc:a&skey=k&action=read")));
+        assert!(!wide.covers(&s("space:*?authority=did:plc:a&skey=k&action=read")));
+        assert!(!wide.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&action=read&manage=update")));
+        let own = s("space:x.y.room?authority=did:plc:a&skey=*&action=read_self");
+        assert!(own.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&action=read_self")));
+        assert!(!own.covers(&s("space:x.y.room?authority=did:plc:a&skey=k&action=read")));
+        assert!(!own.covers(&s("space:x.y.room?authority=did:plc:b&skey=k&action=read_self")));
     }
 
     #[test]

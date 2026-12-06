@@ -770,6 +770,13 @@ struct Args {
     /// keys. With a PLC directory only. Off: straight to consent.
     #[arg(long, env = "VLPDS_SIGNUP_RECOVERY_KEY")]
     signup_recovery_key: bool,
+    /// OAuth delegation: an app granted `transition:delegate` may trade its
+    /// access token (RFC 8693 token exchange) for a one-time code that
+    /// gives another app a session of its own, with a part of the first
+    /// app's scope, its own lifetime and refresh. Off: the scope is
+    /// unknown and the grant type unsupported.
+    #[arg(long, env = "VLPDS_OAUTH_DELEGATION")]
+    oauth_delegation: bool,
     /// Create an account only once its email is confirmed. A sign-up with
     /// a password or passkey (and one with a sign-in provider that didn't
     /// vouch for the address) waits as a pending sign-up, holding its
@@ -1694,6 +1701,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         confirm_signup: args.confirm_signup,
         signup_methods: args.signup_methods,
         signup_recovery_key: args.signup_recovery_key,
+        oauth_delegation: args.oauth_delegation,
         require_email_confirmation: args.require_email_confirmation,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,
