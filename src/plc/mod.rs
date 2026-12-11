@@ -1081,6 +1081,35 @@ impl Plc {
         Ok(submitted.into_inner().unwrap_or(change))
     }
 
+    /// Puts a key the user holds first in `did`'s rotation keys, ahead of
+    /// every other (a key already listed moves to the front). Ok(false):
+    /// already first, nothing submitted.
+    pub async fn put_user_rotation_key(&self, did: &str, did_key: &str) -> Result<bool, PlcError> {
+        if !valid_did_key(did_key) {
+            return Err(invalid("not a compressed secp256k1 or P-256 did:key"));
+        }
+        if self.is_server_key(did_key) || self.recovery_did_key.as_deref() == Some(did_key) {
+            return Err(invalid("that key is this server's, not yours"));
+        }
+        self.update(did, "user_rotation_key", |last| {
+            let before = rotation_keys(not_tombstone(last)?);
+            if before.first().map(String::as_str) == Some(did_key) {
+                return Ok(None);
+            }
+            let mut after = vec![did_key.to_string()];
+            after.extend(before.into_iter().filter(|k| k != did_key));
+            if after.len() > MAX_ROTATION_ENTRIES {
+                return Err(invalid(format!("Too many rotation keys (max {MAX_ROTATION_ENTRIES})")));
+            }
+            self.update_op(last, |m| {
+                m.insert("rotationKeys".into(), json!(after));
+                Ok(())
+            })
+            .map(Some)
+        })
+        .await
+    }
+
     /// `ensureLastOp`.
     pub async fn last_op(&self, did: &str) -> Result<J, PlcError> {
         let last = self.client.last_op(did).await?;

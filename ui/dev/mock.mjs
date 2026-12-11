@@ -10,6 +10,11 @@ const now = Date.now()
 const iso = (ago) => new Date(now - ago).toISOString()
 const dot = (c) => `data:image/svg+xml;base64,${Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="${c}"/></svg>`).toString('base64')}`
 
+// the account's did:plc: one key of its own (VLPDS_MOCK_NO_KEY=1: none, for the step after signing in)
+const SERVER_KEY = 'did:key:zQ3shZc2QzApp2oymGvQbzP8eKheVshBHbU4ZYjeXqwSKEn6N'
+const MY_KEY = 'did:key:zQ3shtxV1FrJfhqE1dvxYRcCknWNjHc3c5X1y3ZSoPDi2aur2'
+const plc = { did: 'did:plc:mock', rotationKeys: env('VLPDS_MOCK_NO_KEY') === '1' ? [SERVER_KEY] : [MY_KEY, SERVER_KEY] }
+
 const view = (p) => ({
   icon: null,
   callbackUrl: `https://pds.example.com/oauth/federated/callback/${p.id}`,
@@ -176,6 +181,16 @@ function handle(nsid, body, method) {
       return { body: { passwords: [] } }
     case 'vlpds.oauth.listSessions':
       return { body: { sessions: oauthSessions } }
+    case 'vlpds.identity.getPlcData':
+      return { body: { ...plc, serverKeys: [SERVER_KEY], recoveryKey: null, recommendedRotationKeys: [SERVER_KEY] } }
+    case 'com.atproto.identity.requestPlcOperationSignature':
+      return { body: {} }
+    case 'com.atproto.identity.signPlcOperation':
+      if (!body.token) return fail(400, 'InvalidToken', 'Token is required')
+      return { body: { operation: { type: 'plc_operation', rotationKeys: body.rotationKeys } } }
+    case 'com.atproto.identity.submitPlcOperation':
+      plc.rotationKeys = body.operation.rotationKeys
+      return { body: {} }
     case 'vlpds.server.getSignInSecurity':
       return { body: { oauthOnly: false, blockAppPasswords: false, alerts: { password: true, appPassword: true }, alertsPerDay: 5, secondFactor: false, trustDays: 30, trustedBrowsers: [], recentSignIns: [] } }
     default:

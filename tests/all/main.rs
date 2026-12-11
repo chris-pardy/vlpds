@@ -156,6 +156,7 @@ mod shard_ingest;
 mod shrike_adopt;
 mod sign_in_security;
 mod signature_faults;
+mod signup_recovery_key;
 mod smtp_mail;
 mod spaces;
 mod spaces_account_page;

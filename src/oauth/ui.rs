@@ -792,6 +792,62 @@ pub fn passkey_signup(br: &Brand, ctx: &Ctx, f: &PasskeySignup) -> String {
     page_with_script(br, "Save your passkey", &b, SIGNUP_JS)
 }
 
+/// What a rotation key is, for people meeting the word here.
+pub const RECOVERY_KEY_GUIDE: &str = "https://atproto.com/guides/account-recovery#rotation-keys";
+
+/// The recovery key step's script: the key math (rk_keygen.js), then the
+/// page (rk_page.js).
+pub const RECOVERY_KEY_JS: &str = concat!(include_str!("rk_keygen.js"), include_str!("rk_page.js"));
+
+static RECOVERY_KEY_JS_HASH: LazyLock<String> =
+    LazyLock::new(|| base64::engine::general_purpose::STANDARD.encode(sha256(RECOVERY_KEY_JS)));
+
+pub fn csp_recovery_key(brand: &Brand, form_action: &[String]) -> String {
+    format!("{}; script-src 'sha256-{}'", csp(brand, form_action), *RECOVERY_KEY_JS_HASH)
+}
+
+/// After a sign-up, before consent (`--signup-recovery-key`): a recovery
+/// key made in this browser, its did:key alone posted. Skip always works,
+/// JavaScript or not.
+pub fn recovery_key(br: &Brand, ctx: &Ctx, did: &str, handle: &str, error: Option<&str>) -> String {
+    let server = e(ctx.server_name);
+    let mut b = format!(
+        "<h1>Protect your identity</h1><p class=\"muted\">@{} is ready. One more optional step before you continue to</p>{}\
+<p>A <b>recovery key</b> (a <i>rotation key</i>) is a key only you hold that can change your identity. It goes first, ahead of \
+{server}'s, so you can move your account to a new host without {server}'s help and keep your handle and followers. \
+<a href=\"{RECOVERY_KEY_GUIDE}\" target=\"_blank\" rel=\"noopener noreferrer\">What's a rotation key?</a></p>\
+<p class=\"note\"><b>Made here, kept here.</b> The key is made in this browser. Only its public half is sent to {server}; \
+the private key never leaves this page, and nobody can show it to you again.</p>",
+        e(handle),
+        client_block(ctx),
+    );
+    if let Some(err) = error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(err)));
+    }
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"/oauth/authorize/recovery-key\" id=\"rk\" data-did=\"{}\" data-handle=\"{}\" data-server=\"{server}\">{}\
+<input type=\"hidden\" name=\"did\" value=\"{}\"><input type=\"hidden\" name=\"did_key\" value=\"\">\
+<button type=\"button\" id=\"rk-make\" class=\"primary wide\" hidden>Make my recovery key</button>\
+<div id=\"rk-made\" hidden>\
+<p class=\"warn\"><b>Save the private key now</b>, in a password manager or as the downloaded file, and keep it private. \
+If you lose it, you lose this recovery option (nothing else changes). If someone else gets it, they could take control of your identity.</p>\
+<p class=\"hint\">Private key (secret)</p><div class=\"client\" id=\"rk-priv\"></div>\
+<div class=\"row\"><button type=\"button\" id=\"rk-copy\">Copy</button><button type=\"button\" id=\"rk-dl\">Download as a file</button>\
+<span class=\"muted\" id=\"rk-copied\" role=\"status\"></span></div>\
+<p class=\"hint\">Public key (the part {server} gets)</p><div class=\"client\" id=\"rk-pub\"></div>\
+<label class=\"check\"><input type=\"checkbox\" id=\"rk-saved\"> I saved the private key somewhere safe</label>\
+</div>\
+<noscript><p class=\"hint\">Making a recovery key needs JavaScript. Continue, and add one later from your account's Security page.</p></noscript>\
+<div class=\"row\"><button type=\"submit\" class=\"back\" name=\"action\" value=\"skip\" formnovalidate>Not now</button>\
+<button type=\"submit\" id=\"rk-add\" class=\"primary\" name=\"action\" value=\"add\" hidden disabled>Add it to my account</button></div></form>",
+        e(did),
+        e(handle),
+        hidden(ctx),
+        e(did),
+    ));
+    page_with_script(br, "Protect your identity", &b, RECOVERY_KEY_JS)
+}
+
 /// Account creation with a sign-in provider's identity: no password.
 pub struct FederatedSignup<'a> {
     pub ticket: &'a str,
@@ -1375,6 +1431,28 @@ pub(crate) mod tests {
         if let Ok(dir) = std::env::var("VLPDS_CONSENT_DUMP") {
             std::fs::write(format!("{dir}/{name}.html"), html).unwrap();
         }
+    }
+
+    #[test]
+    fn the_recovery_key_step_posts_only_the_public_key() {
+        let ctx = Ctx {
+            request_uri: "urn:ietf:params:oauth:request_uri:req-x",
+            csrf: "c",
+            client_id: "https://app.example/client-metadata.json",
+            loopback: false,
+            server_name: "account.example",
+        };
+        dump("recovery-key", &recovery_key(&Brand::default(), &ctx, "did:plc:ewvi7nxzyoun6zhxrhs64oiz", "alice.cavu.social", None));
+        // a hostile handle or error text is shown as text
+        let html = recovery_key(&Brand::default(), &ctx, "did:plc:abc", "<b>alice</b>.test", Some("no <i>luck</i>"));
+        assert!(html.contains(RECOVERY_KEY_GUIDE), "{html}");
+        assert!(html.contains("action=\"/oauth/authorize/recovery-key\""), "{html}");
+        assert!(html.contains("name=\"did_key\"") && html.contains("value=\"skip\""), "{html}");
+        // the private key is only ever text the script writes, never a field
+        assert!(!html.contains("name=\"private") && !html.contains("<b>alice"), "{html}");
+        assert!(html.contains("no &lt;i&gt;luck"), "{html}");
+        assert!(html.contains(&format!("<script>{RECOVERY_KEY_JS}</script>")));
+        assert!(csp_recovery_key(&Brand::default(), &[]).contains(&*RECOVERY_KEY_JS_HASH));
     }
 
     #[test]

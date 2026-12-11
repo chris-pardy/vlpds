@@ -764,6 +764,12 @@ struct Args {
     /// password only, as before.
     #[arg(long, env = "VLPDS_SIGNUP_METHODS")]
     signup_methods: bool,
+    /// After an OAuth sign-up makes an account (any method), before the
+    /// app's consent: offer a recovery key made in the browser (the
+    /// private key never leaves it), put first in the new DID's rotation
+    /// keys. With a PLC directory only. Off: straight to consent.
+    #[arg(long, env = "VLPDS_SIGNUP_RECOVERY_KEY")]
+    signup_recovery_key: bool,
     /// Create an account only once its email is confirmed. A sign-up with
     /// a password or passkey (and one with a sign-in provider that didn't
     /// vouch for the address) waits as a pending sign-up, holding its
@@ -1682,6 +1688,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         suggest_signup_handle: args.suggest_signup_handle,
         confirm_signup: args.confirm_signup,
         signup_methods: args.signup_methods,
+        signup_recovery_key: args.signup_recovery_key,
         require_email_confirmation: args.require_email_confirmation,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,

@@ -4,6 +4,7 @@ import { domainOf } from '../../lib/domains'
 import { useLoad } from '../../lib/hooks'
 import { Link, navigate, useSearch } from '../../lib/router'
 import { call, setSession, XrpcError } from '../../lib/xrpc'
+import { markSignedIn } from './ProtectIdentity'
 
 type Describe = { availableUserDomains: string[]; inviteCodeRequired?: boolean; vlpds?: { signupEmailConfirmation?: boolean } }
 
@@ -71,6 +72,7 @@ export function SignUp() {
         return
       }
       const out = await call('com.atproto.server.createAccount', { body })
+      markSignedIn()
       setSession(out)
       navigate('/account', { replace: true })
     } catch (err) {
@@ -187,6 +189,7 @@ function CheckEmail({ pending, onChange, onBack }: { pending: Pending; onChange:
     try {
       const out = await call('vlpds.account.confirmSignup', { body: { signupToken: pending.token, code: code.trim() || undefined } })
       onChange(null)
+      markSignedIn()
       setSession(out)
       navigate('/account', { replace: true })
     } catch (err) {

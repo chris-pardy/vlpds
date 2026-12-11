@@ -214,6 +214,30 @@ exists. A new DID's `rotationKeys` are `[user key?, operator recovery key?, serv
   the user can paste a did:key. A DID that lists a key that isn't ours is marked `plcExternalOps`, and from
   then on its document is read from the directory.
 
+### A recovery key at sign-up
+
+With `--signup-recovery-key` (and a PLC directory), an OAuth sign-up that makes an account goes to
+"Protect your identity" before the app's consent screen, whatever the method (password, passkey, a
+sign-in provider, or the emailed code under `--require-email-confirmation`). The page's script (allowed
+by hash, no fetch, no libraries) makes a secp256k1 key with `crypto.getRandomValues` and shows the
+private key once, as a multikey, with Copy and "Download as a file" (the DID, handle, public key and
+the private key as a multikey and as hex: the formats goat and PDS MOOver's restore read). The private
+key is never in a form field, so the page can't send it. "Add it to my account", enabled once the person
+says they saved it, posts only the did:key. The server puts it first in the DID's rotation keys with one
+op signed by its own rotation key, and marks the DID `plcExternalOps`. That op needs no emailed code:
+it is allowed once, for 30 minutes, to the device that made the account in the same OAuth request.
+The page links the atproto guide's [Rotation Keys](https://atproto.com/guides/account-recovery#rotation-keys).
+"Not now" changes nothing, and so does a request on another device. Either way the flow goes on to
+consent.
+`vlpds_signup_recovery_keys_total` counts `added` and `skipped`.
+
+Signing in on the account page itself (password, passkey, a sign-in provider, or its sign-up), where
+no app is waiting for a redirect, goes to "Protect your identity" first when the account has no key
+of its own ahead of the server's: the key picker the Security tab
+uses and an emailed code, then the page asked for. "Not now" skips that step
+at sign-in in that browser for 30 days. Either way, the Security tab's Recovery key section adds or
+removes one later.
+
 vlpds only checks that the server key is present (on submit and activation), so users can put their own
 keys ahead of it. If the server key is lost, the server can't update its accounts' DIDs anymore, but users
 with their own recovery key can still recover theirs.

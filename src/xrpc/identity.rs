@@ -893,7 +893,7 @@ fn has_plc_external(a: &Account) -> bool {
     a.extra.get(PLC_EXTERNAL).and_then(J::as_bool).unwrap_or(false)
 }
 
-async fn mark_plc_external(app: &App, did: &str) -> XResult<()> {
+pub(super) async fn mark_plc_external(app: &App, did: &str) -> XResult<()> {
     app.mutate_account(did, false, false, false, |a| {
         if has_plc_external(a) {
             return Ok(false);

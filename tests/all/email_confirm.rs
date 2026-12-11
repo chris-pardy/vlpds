@@ -51,7 +51,7 @@ async fn dev_mail(s: &Srv, email: &str) -> Vec<J> {
 }
 
 /// The newest sign-up mail's code.
-async fn code_of(s: &Srv, email: &str) -> String {
+pub(crate) async fn code_of(s: &Srv, email: &str) -> String {
     dev_mail_token(s, email, "confirm_signup").await
 }
 
@@ -73,7 +73,14 @@ fn not(code: &str) -> &'static str {
 }
 
 /// PAR (prompt=create), then the sign-up page's password form.
-async fn password_signup(s: &Srv, b: &mut Browser, f: &Flow<'_>, p: &Pkce, label: &str, email: &str) -> (String, Page) {
+pub(crate) async fn password_signup(
+    s: &Srv,
+    b: &mut Browser,
+    f: &Flow<'_>,
+    p: &Pkce,
+    label: &str,
+    email: &str,
+) -> (String, Page) {
     let ru = f.request_uri(s, p, "ec").await;
     let (st, _, html) = b.authorize(s, f, &ru).await;
     assert_eq!(st, 200, "{html}");
@@ -91,17 +98,17 @@ async fn password_signup(s: &Srv, b: &mut Browser, f: &Flow<'_>, p: &Pkce, label
 }
 
 /// The pending sign-up a redirect to its "Check your email" page names.
-fn pending_did(h: &HeaderMap) -> String {
+pub(crate) fn pending_did(h: &HeaderMap) -> String {
     let (path, q) = location_params(h);
     assert_eq!(path, "/oauth/sign-up/email");
     q["id"].clone()
 }
 
-async fn check_page(s: &Srv, b: &mut Browser, did: &str) -> Page {
+pub(crate) async fn check_page(s: &Srv, b: &mut Browser, did: &str) -> Page {
     b.get(s, &format!("{}/oauth/sign-up/email?id={}", s.base, enc(did))).await
 }
 
-async fn post_check(s: &Srv, b: &mut Browser, did: &str, html: &str, extra: &[(&str, &str)]) -> Page {
+pub(crate) async fn post_check(s: &Srv, b: &mut Browser, did: &str, html: &str, extra: &[(&str, &str)]) -> Page {
     let csrf = csrf_of(html);
     let mut pairs = vec![("id", did), ("csrf", csrf.as_str())];
     pairs.extend_from_slice(extra);

@@ -89,6 +89,7 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/oauth/authorize/select", post(authorize_select))
         .route("/oauth/authorize/act-as", post(authorize_act_as))
         .route("/oauth/authorize/consent", post(authorize_consent))
+        .route("/oauth/authorize/recovery-key", post(authorize_recovery_key))
         .route("/oauth/sign-up/email", get(signup_email_get).post(signup_email_post))
         .route("/oauth/sign-up/confirm", get(signup_link_get).post(signup_link_post))
         .route("/oauth/account", get(account_page))
@@ -132,6 +133,7 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
         "/oauth/authorize/select"
         | "/oauth/authorize/act-as"
         | "/oauth/authorize/consent"
+        | "/oauth/authorize/recovery-key"
         | "/oauth/authorize/sign-up" => request(params().get("request_uri")),
         // sign-in: the account's owner (its rate limits, 2FA lockout and
         // account record are there); the code step names no account, so the
@@ -433,6 +435,7 @@ async fn par_inner(app: &App, headers: &HeaderMap, body: &[u8]) -> Result<J, OAu
         passkey_signup: None,
         controller: None,
         controller_epoch: String::new(),
+        recovery_key_offer: None,
     };
     store::put_request(app, &id, Some(&req)).await?;
     Ok(json!({"request_uri": store::request_uri(&id), "expires_in": PAR_EXPIRES_IN - 1}))
@@ -2420,7 +2423,85 @@ async fn signed_up(app: &App, mut flow: Flow, did: &str, auth_cred: Option<Strin
     if let Err(e) = store::put_device(app, &flow.device).await {
         return server_error_page(app, "Sign-up failed", &e.description);
     }
-    consent_step(app, flow, did).await
+    after_sign_up(app, flow, did).await
+}
+
+/// How long the recovery key step stays open after the sign-up.
+const RECOVERY_KEY_OFFER_SECS: i64 = 30 * 60;
+
+/// A sign-up made `did` in this request: with `--signup-recovery-key` (and
+/// a PLC directory), the recovery key step; else consent.
+async fn after_sign_up(app: &App, mut flow: Flow, did: &str) -> Response {
+    if !(app.config.signup_recovery_key && app.plc.is_some() && did.starts_with("did:plc:")) {
+        return consent_step(app, flow, did).await;
+    }
+    flow.req.recovery_key_offer =
+        Some(store::RecoveryKeyOffer { did: did.to_string(), until: now_secs() + RECOVERY_KEY_OFFER_SECS });
+    if let Err(e) = store::put_request(app, &flow.id, Some(&flow.req)).await {
+        return server_error_page(app, "Sign-up failed", &e.description);
+    }
+    recovery_key_page(app, &flow, did, None, StatusCode::OK).await
+}
+
+/// "Protect your identity": a key made in the browser, whose did:key alone
+/// is posted. The private key never leaves the page (ui::RECOVERY_KEY_JS).
+async fn recovery_key_page(app: &App, flow: &Flow, did: &str, error: Option<&str>, status: StatusCode) -> Response {
+    let handle = account_any(app, did).await.map(|a| a.handle).unwrap_or_default();
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    let body = ui::recovery_key(&app.config.brand, &flow.ctx(&csrf, &name), did, &handle, error);
+    let mut r = flow.page(app, body);
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&ui::csp_recovery_key(&app.config.brand, &flow.form_action())).unwrap(),
+    );
+    r
+}
+
+/// The recovery key step's form: `action=add` with the browser's `did_key`
+/// puts it first in the DID's rotation keys (one PLC update signed by the
+/// server's key: the person made this account in this request, so no
+/// emailed code); anything else skips. Either way, on to consent, and the
+/// offer is spent.
+async fn authorize_recovery_key(State(app): AppState, headers: HeaderMap, body: AxBytes) -> Response {
+    let (mut flow, f) = match form_flow(&app, &headers, &body).await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let did = f.get("did").cloned().unwrap_or_default();
+    let signed_in = device_accounts(&app, &flow.device).await.iter().any(|(d, _)| *d == did);
+    let offer = flow.req.recovery_key_offer.clone().filter(|o| o.did == did && signed_in);
+    let Some(offer) = offer else {
+        return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+    };
+    let add = f.get("action").map(String::as_str) == Some("add") && now_secs() < offer.until;
+    if add {
+        let key = f.get("did_key").map(|k| k.trim().to_string()).unwrap_or_default();
+        let Some(plc) = app.plc.clone() else { return consent_step(&app, flow, &did).await };
+        if !crate::plc::valid_did_key(&key) {
+            let msg = "That isn't a key this page made. Make a new one and try again.";
+            return recovery_key_page(&app, &flow, &did, Some(msg), StatusCode::BAD_REQUEST).await;
+        }
+        if let Err(e) = plc.put_user_rotation_key(&did, &key).await {
+            tracing::warn!(%did, "adding a recovery key after sign-up: {e}");
+            let msg = format!("We couldn't add your recovery key: {e}. Try again, or skip and add one later from your account's Security page.");
+            return recovery_key_page(&app, &flow, &did, Some(&msg), StatusCode::BAD_GATEWAY).await;
+        }
+        // a key that isn't ours can now change the DID: its document is
+        // the directory's from here on
+        if let Err(e) = super::identity::mark_plc_external(&app, &did).await {
+            tracing::warn!(%did, "marking a DID with a user recovery key: {}", e.message);
+        }
+        crate::metrics::SIGNUP_RECOVERY_KEYS.with_label_values(&["added"]).inc();
+    } else {
+        crate::metrics::SIGNUP_RECOVERY_KEYS.with_label_values(&["skipped"]).inc();
+    }
+    flow.req.recovery_key_offer = None;
+    if let Err(e) = store::put_request(&app, &flow.id, Some(&flow.req)).await {
+        return server_error_page(&app, "Authorization failed", &e.description);
+    }
+    consent_step(&app, flow, &did).await
 }
 
 /// Creates the account as createAccount does (without a legacy session),
@@ -3800,7 +3881,7 @@ pub(super) async fn federated_signed_up(
                 Err(e) => return e.into_response(app),
             };
             match finish_device_sign_in(app, &mut flow.device, did.to_string(), epoch, Some(cred), false).await {
-                Ok(_) => consent_step(app, flow, did).await,
+                Ok(_) => after_sign_up(app, flow, did).await,
                 Err(e) => server_error_page(app, "Sign-up failed", &e.description),
             }
         }

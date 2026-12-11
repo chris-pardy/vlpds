@@ -213,6 +213,7 @@ lazy!(OIDC_REQUESTS: IntCounterVec = register_int_counter_vec!("vlpds_oidc_reque
 lazy!(FEDERATED_SIGN_INS: IntCounterVec = register_int_counter_vec!("vlpds_federated_callbacks_total", "Third-party sign-in callbacks by purpose (sign_in, link) and result: ok, unknown_identity (no account uses it), refused (state, device or id_token checks), provider_error (the provider said no or failed), error", &["purpose", "result"]));
 lazy!(FEDERATED_IDENTITIES: IntCounterVec = register_int_counter_vec!("vlpds_federated_identities_total", "Third-party identities linked to or unlinked from accounts", &["event"]));
 lazy!(PASSKEYS: IntCounterVec = register_int_counter_vec!("vlpds_passkeys_total", "Passkey changes by event: registered (an owner added one on the Security page), removed (an owner removed one), reset (the operator's resetSecondFactors removed them; counts accounts)", &["event"]));
+lazy!(SIGNUP_RECOVERY_KEYS: IntCounterVec = register_int_counter_vec!("vlpds_signup_recovery_keys_total", "The recovery key step after an OAuth sign-up (--signup-recovery-key), by outcome: added (the browser's key put first in the DID's rotation keys), skipped", &["outcome"]));
 lazy!(PASSKEY_FAILURES: IntCounterVec = register_int_counter_vec!("vlpds_passkey_failures_total", "Passkey registrations and assertions refused, by the check that failed: malformed, too_large, type, challenge (wrong, expired or bound to another flow), origin, cross_origin, rp_id, user_present, user_verified (passwordless without a PIN or biometric), algorithm, key, signature, credential_id, counter (a hardware key's counter went backwards, or it was flagged for that), unknown_credential (not one of the account's), replay (its challenge was already used)", &["reason"]));
 lazy!(PASSKEY_COUNTER_REGRESSIONS: IntCounterVec = register_int_counter_vec!("vlpds_passkey_counter_regressions_total", "Passkey sign-ins whose signature counter went backwards, by result: refused (a key that can't be synced: flagged and the owner mailed), accepted (a synced passkey, whose copies are expected)", &["result"]));
 lazy!(TRUSTED_BROWSERS: IntCounterVec = register_int_counter_vec!("vlpds_trusted_browsers_total", "Trusted browsers (skip the second factor for --trusted-device-days): granted (\"trust this browser\" after a code), revoked (one, or all, from the account page)", &["event"]));
@@ -544,6 +545,7 @@ static LABELLED_COUNTERS: &[(&LazyLock<IntCounterVec>, &[&str])] = &[
     (&SIGN_IN_ALERTS, &["mailed", "budget", "account_limit", "muted", "no_email", "email_code", "baseline"]),
     (&TRUSTED_BROWSERS, &["granted", "revoked"]),
     (&PASSKEYS, &["registered", "removed", "reset"]),
+    (&SIGNUP_RECOVERY_KEYS, &["added", "skipped"]),
     (&FEDERATED_IDENTITIES, &["linked", "unlinked"]),
     (
         &PASSKEY_FAILURES,

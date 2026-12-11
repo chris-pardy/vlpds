@@ -121,6 +121,8 @@ edges:
   `vlpds_last_exit_reason_info{reason,code}`. It reads that from the exit-state file in
   `--cache-dir`, so keep that directory on a disk that survives restarts. See
   [exit codes](runbook.md#exit-codes-and-fail-stops).
+- `vlpds_signup_recovery_keys_total{outcome}` counts the recovery key step after an OAuth sign-up
+  (`--signup-recovery-key`): `added` or `skipped`.
 - Passkeys have their own counters. `vlpds_passkeys_total{event}` counts registrations, removals
   and operator resets, `vlpds_passkey_failures_total{reason}` counts refused ceremonies by the check
   that failed, and `vlpds_passkey_counter_regressions_total{result}` counts counters that went

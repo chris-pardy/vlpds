@@ -18,6 +18,7 @@ import { Blobs } from './Blobs'
 import { Export, Preferences } from './Data'
 import { Danger } from './Danger'
 import { SignUp } from './SignUp'
+import { AfterSignIn, markSignedIn } from './ProtectIdentity'
 
 const NAV = [
   { to: '/account', label: 'Overview' },
@@ -129,7 +130,7 @@ function SignedIn({ p }: { p: string }) {
         </aside>
         {/* a switch remounts the pages, so everything loads again as the new account */}
         <main className="content" id="main" key={s.did}>
-          {page}
+          {asCharacter || remoteOwner ? page : <AfterSignIn>{page}</AfterSignIn>}
           <BrandFooter />
         </main>
       </div>
@@ -185,7 +186,10 @@ type Provider = { id: string; name: string; icon: string | null }
 // single-use ticket in its device cookie. Strict mode runs effects twice: one pickup per load.
 let pickup: Promise<void> | undefined
 function pickUpFederatedSession(): Promise<void> {
-  pickup ??= call('vlpds.server.createFederatedSession', { method: 'POST' }).then((out) => setSession(out))
+  pickup ??= call('vlpds.server.createFederatedSession', { method: 'POST' }).then((out) => {
+    markSignedIn()
+    setSession(out)
+  })
   return pickup
 }
 
@@ -289,6 +293,7 @@ function SignIn() {
     const out = await call('vlpds.server.createPasskeySession', {
       body: { did: owner, credential, trustDevice: did && trust ? true : undefined },
     })
+    markSignedIn()
     setSession(out)
   }
 
@@ -336,6 +341,7 @@ function SignIn() {
             trustDevice: step !== 'password' && trust ? true : undefined,
           },
         })
+        markSignedIn()
         setSession(out)
       } catch (err) {
         if (err instanceof XrpcError && err.error === 'AuthFactorTokenRequired') {

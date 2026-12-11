@@ -116,6 +116,18 @@ pub struct RequestData {
     /// The controller's credential epoch at the approval.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub controller_epoch: String,
+    /// `--signup-recovery-key`: this request just made the account `did`,
+    /// which may put a key of its own first in its rotation keys (the
+    /// recovery key step) until `until`, once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key_offer: Option<RecoveryKeyOffer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryKeyOffer {
+    pub did: String,
+    pub until: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
