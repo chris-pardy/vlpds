@@ -44,7 +44,7 @@ const MAX_APPS: usize = 200;
 
 /// Methods run on the node holding the account in their `account` input
 /// (`crate::forward`), whoever calls: it changes there.
-pub const ACCOUNT_ROUTED: [&str; 9] = [
+pub const ACCOUNT_ROUTED: [&str; 11] = [
     "vlpds.account.setManaged",
     "vlpds.account.getManagedAccount",
     "vlpds.account.setManagedApp",
@@ -54,6 +54,8 @@ pub const ACCOUNT_ROUTED: [&str; 9] = [
     "vlpds.account.removeManagedPasskey",
     "vlpds.account.previewManagedApp",
     "vlpds.account.dismissManagedAsk",
+    "vlpds.account.searchManagedApps",
+    "vlpds.account.getListedApp",
 ];
 
 pub fn routes() -> Router<Arc<App>> {
@@ -548,6 +550,9 @@ pub(super) async fn view(app: &App, a: &Account) -> XResult<J> {
     out["apps"] = json!(apps);
     (out["passkeys"], out["setupLink"]) = super::managed_setup::sign_in_view(app, &a.did).await?;
     out["asks"] = super::managed_apps::asks_view(app, &a.did).await?;
+    if let Some(d) = super::app_directory::name(app) {
+        out["appDirectory"] = json!(d);
+    }
     Ok(out)
 }
 

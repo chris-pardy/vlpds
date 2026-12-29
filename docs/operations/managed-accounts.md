@@ -42,6 +42,7 @@ account, allows apps, blocks things, and sets up the account's devices.
 | `--managed-accounts-apps` | `VLPDS_MANAGED_ACCOUNTS_APPS` | Apps every managed account may use: OAuth `client_id`s, separated by commas. |
 | `--managed-accounts-full-access-apps` | `VLPDS_MANAGED_ACCOUNTS_FULL_ACCESS_APPS` | The same, for apps the blocked list doesn't apply to. |
 | `--managed-accounts-blocked` | `VLPDS_MANAGED_ACCOUNTS_BLOCKED` | What a new managed account starts out with blocked. |
+| `--app-directory` | `VLPDS_APP_DIRECTORY` | Where controllers find apps by name, such as `https://atstore.fyi`. Off: they need an app's `client_id`, or to be asked for it. |
 
 The two app lists **apply to existing accounts too**: a game added there is open to every managed
 account at its next sign-in, except those whose controller removed it. List only apps you vouch
@@ -78,6 +79,19 @@ A scope can say what it allows but not "everything except". So a grant of everyt
 `rpc:*`, every collection of a space) is withheld whole while something of its kind is blocked for
 the app. An app that only asks for such grants is refused, rather than signed in and unable to do
 anything.
+
+## Finding an app
+
+With `--app-directory`, a controller searches for an app by name and picks it from the results.
+The directory only suggests a `client_id`: the server fetches the app's own metadata before showing
+what it asks for, and that is what gets allowed. **Being listed says nothing about whether an app
+suits the account.** Some listings share one `client_id` (games on one site, for instance), so
+allowing one allows them all; the page says so when the names differ.
+
+The directory gets the search and the pick from the server, not from the controller's browser, and
+isn't told who is asking or for which account. It has to answer
+`fyi.atstore.directory.searchListings` and `fyi.atstore.directory.getListingAuth`. An app it lists
+without a `client_id` can't be picked; asking from the account's device still works.
 
 ## Asking for an app
 
@@ -150,6 +164,9 @@ there for this server's account page). A service JWT or an app password isn't en
 - `vlpds.account.previewManagedApp?account=&clientId=`: `{ name, url, asksFor, wantsEverything,
   worksWithFullAccess }`, where `asksFor` is the part of the blocked list the app asks for.
 - `vlpds.account.dismissManagedAsk { account, clientId }`
+- `vlpds.account.searchManagedApps?account=&q=`: `{ apps: [{ uri, name, tagline? }] }` from the app
+  directory, at most 10.
+- `vlpds.account.getListedApp?account=&uri=`: the `clientId` of one of them, or `NoClientId`.
 - `vlpds.account.createManagedSetupLink { account, name? }`: `{ url, name, expiresAt }`. At most 10
   a day for an account.
 - `vlpds.account.revokeManagedSetupLink { account }`

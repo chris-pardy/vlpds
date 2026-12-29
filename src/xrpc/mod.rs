@@ -5,6 +5,7 @@ mod account_stats;
 mod admin;
 pub mod admin_audit;
 mod admin_tools;
+mod app_directory;
 mod appview_override;
 pub mod authn;
 mod blob_quota;

@@ -14,7 +14,12 @@ export type ManagedView = {
   passkeys?: { id: string; name: string; createdAt: string; lastUsedAt?: string; suspectAt?: string }[]
   setupLink?: { name: string; expiresAt: string } | null
   asks?: { clientId: string; name: string; askedAt: string }[]
+  /** Where apps can be found by name (--app-directory): its host. */
+  appDirectory?: string
 }
+
+/** An app as the directory lists it. */
+export type ListedApp = { uri: string; name: string; tagline?: string }
 
 /** previewManagedApp: what an app asks for, against this account's blocked list. */
 export type AppPreview = {
@@ -59,6 +64,11 @@ export function appHost(clientId: string): string {
   } catch {
     return clientId
   }
+}
+
+/** Whether what was typed to find an app is its client ID rather than a name. */
+export function isClientId(typed: string): boolean {
+  return /^https?:\/\//i.test(typed.trim())
 }
 
 /** What an app may do, in a few words. */

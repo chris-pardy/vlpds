@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { accessLabel, appHost, entryLabel, parseEntry } from '../src/lib/managed.ts'
+import { accessLabel, appHost, entryLabel, isClientId, parseEntry } from '../src/lib/managed.ts'
 
 test('blocked entries read as what they stop', () => {
   assert.equal(entryLabel('rpc:chat.bsky.*'), 'Bluesky direct messages')
@@ -24,4 +24,9 @@ test('access in words', () => {
   assert.equal(accessLabel({ access: 'full', allow: [] }, blocked), 'Full access')
   assert.equal(accessLabel({ access: 'limited', allow: [] }, blocked), 'The blocked list applies')
   assert.equal(accessLabel({ access: 'limited', allow: ['app.bsky.feed.post', 'com.example.gone'] }, blocked), 'Also allowed: Bluesky posts and replies')
+})
+
+test('a client ID is told from a name to search for', () => {
+  assert.ok(isClientId(' https://game.example/client-metadata.json'))
+  for (const name of ['Bird Game', 'game.example', 'https', '']) assert.ok(!isClientId(name), name)
 })

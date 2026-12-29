@@ -824,6 +824,12 @@ struct Args {
     /// (rpc:chat.bsky.*). Existing accounts keep their own list.
     #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS_BLOCKED", value_delimiter = ',', value_parser = blocked_entry)]
     managed_accounts_blocked: Vec<String>,
+    /// With --managed-accounts: an app directory, such as
+    /// https://atstore.fyi, where controllers find an app to allow by name
+    /// (it speaks fyi.atstore.directory.*). It gets what they search for,
+    /// from this server.
+    #[arg(long, env = "VLPDS_APP_DIRECTORY", value_parser = directory_url)]
+    app_directory: Option<String>,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1735,6 +1741,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         managed_accounts_apps: trimmed(&args.managed_accounts_apps),
         managed_accounts_full_access_apps: trimmed(&args.managed_accounts_full_access_apps),
         managed_accounts_blocked: trimmed(&args.managed_accounts_blocked),
+        app_directory: args.app_directory.clone().filter(|d| !d.is_empty()),
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()
@@ -1940,6 +1947,16 @@ fn blocked_entry(s: &str) -> Result<String, String> {
     match vlpds::oauth::narrow::Entry::parse(s) {
         Some(_) => Ok(s.trim().to_string()),
         None => Err("a record type (com.example.type, com.example.*) or a method (rpc:com.example.*)".into()),
+    }
+}
+
+/// --app-directory (empty: none).
+fn directory_url(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    match reqwest::Url::parse(s) {
+        Ok(u) if matches!(u.scheme(), "https" | "http") && u.has_host() => Ok(s.to_string()),
+        _ if s.is_empty() => Ok(String::new()),
+        _ => Err("a URL such as https://atstore.fyi".into()),
     }
 }
 

@@ -4,7 +4,7 @@ import { AddRow, Confirm, CopyText, DomainAffix, Empty, ErrorNotice, Field, Load
 import { domainOf } from '../../lib/domains'
 import { fmtTime } from '../../lib/format'
 import { useAction, useLoad, useOwnerSession } from '../../lib/hooks'
-import { accessLabel, appHost, entryLabel, KNOWN, parseEntry, type AppPreview, type ManagedApp, type ManagedView } from '../../lib/managed'
+import { accessLabel, appHost, entryLabel, isClientId, KNOWN, parseEntry, type AppPreview, type ListedApp, type ManagedApp, type ManagedView } from '../../lib/managed'
 import { Link, navigate } from '../../lib/router'
 import { call, ocall } from '../../lib/xrpc'
 import { listCharacters, switchTo } from './Characters'
@@ -241,7 +241,8 @@ function Apps({ v, onChange }: Part) {
   const apps = (v.apps ?? []).filter((a) => a.access !== 'none')
   const removed = (v.apps ?? []).filter((a) => a.access === 'none')
   const [open, setOpen] = useState<string>()
-  const [typed, setTyped] = useState('')
+  const [listed, setListed] = useState<ListedApp>()
+  const [round, setRound] = useState(0)
   const [removing, setRemoving] = useState<ManagedApp>()
   const set = useAction(async (clientId: string, access: 'none' | 'limited') => {
     await ocall('vlpds.account.setManagedApp', { body: { account: v.did, clientId, access } })
@@ -250,8 +251,12 @@ function Apps({ v, onChange }: Part) {
   })
   const done = () => {
     setOpen(undefined)
-    setTyped('')
+    setRound((n) => n + 1)
     onChange()
+  }
+  const pick = (clientId: string, from?: ListedApp) => {
+    setListed(from)
+    setOpen(clientId)
   }
   const adding = open !== undefined && !apps.some((a) => a.clientId === open)
   return (
@@ -273,7 +278,7 @@ function Apps({ v, onChange }: Part) {
                 </div>
                 {open !== a.clientId && (
                   <div className="row">
-                    <button type="button" className="btn sm" onClick={() => setOpen(a.clientId)}>
+                    <button type="button" className="btn sm" onClick={() => pick(a.clientId)}>
                       Change
                     </button>
                     <button type="button" className="btn danger sm" onClick={() => setRemoving(a)}>
@@ -282,7 +287,7 @@ function Apps({ v, onChange }: Part) {
                   </div>
                 )}
               </div>
-              {open === a.clientId && <AppRules v={v} clientId={a.clientId} current={a} onCancel={() => setOpen(undefined)} onDone={done} />}
+              {open === a.clientId && <AppRules v={v} clientId={a.clientId} current={a} listed={listed} onCancel={() => setOpen(undefined)} onDone={done} />}
             </div>
           ))}
         </div>
@@ -301,21 +306,16 @@ function Apps({ v, onChange }: Part) {
         </p>
       )}
       <div style={{ marginTop: 18 }}>
-        {adding ? (
+        {adding && (
           <>
             <b className="break">{appHost(open)}</b>
-            <AppRules v={v} clientId={open} onCancel={() => setOpen(undefined)} onDone={done} />
+            <AppRules v={v} clientId={open} listed={listed} onCancel={() => setOpen(undefined)} onDone={done} />
           </>
-        ) : (
-          <AddRow
-            label="Allow an app by its client ID"
-            hint={`Easier: open the app on the account's device, sign in as @${v.handle}, and choose "Ask for this app".`}
-            submit={<button className="btn">Look up</button>}
-            onSubmit={() => typed.trim() && setOpen(typed.trim())}
-          >
-            <input type="text" inputMode="url" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="https://app.example/client-metadata.json" autoComplete="off" autoCapitalize="none" spellCheck={false} />
-          </AddRow>
         )}
+        {/* stays mounted: cancelling a pick goes back to the results */}
+        <div hidden={adding}>
+          <FindApp key={round} v={v} onPick={pick} />
+        </div>
       </div>
       <Confirm
         open={!!removing}
@@ -332,17 +332,91 @@ function Apps({ v, onChange }: Part) {
   )
 }
 
+/** Finds an app to allow: by name in the server's directory if it has one, or by client ID. */
+function FindApp({ v, onPick }: { v: ManagedView; onPick: (clientId: string, from?: ListedApp) => void }) {
+  const dir = v.appDirectory
+  const [typed, setTyped] = useState('')
+  const [found, setFound] = useState<{ q: string; apps: ListedApp[] }>()
+  const search = useAction(async (q: string) => {
+    setFound(undefined)
+    pick.setError(undefined)
+    const r = await ocall<{ apps: ListedApp[] }>('vlpds.account.searchManagedApps', { params: { account: v.did, q } })
+    setFound({ q, apps: r.apps })
+  })
+  const pick = useAction(async (a: ListedApp) => {
+    const r = await ocall<{ clientId: string }>('vlpds.account.getListedApp', { params: { account: v.did, uri: a.uri } })
+    onPick(r.clientId, a)
+  })
+  const submit = () => {
+    const t = typed.trim()
+    if (!t || search.busy) return
+    if (!dir || isClientId(t)) onPick(t)
+    else void search.run(t)
+  }
+  const ask = `open the app on the account's device, sign in as @${v.handle}, and choose "Ask for this app".`
+  return (
+    <div className="stack">
+      <AddRow
+        label={dir ? `Find an app on ${dir}` : 'Allow an app by its client ID'}
+        hint={dir ? `Or paste its client ID. If it isn't listed, ${ask}` : `Easier: ${ask}`}
+        error={search.error}
+        submit={
+          <button className="btn" disabled={search.busy}>
+            {search.busy && <Spinner />}
+            {dir && !isClientId(typed) ? 'Search' : 'Look up'}
+          </button>
+        }
+        onSubmit={submit}
+      >
+        <input
+          type="text"
+          inputMode={dir ? 'search' : 'url'}
+          value={typed}
+          onChange={(e) => setTyped(e.target.value)}
+          placeholder={dir ? 'App name' : 'https://app.example/client-metadata.json'}
+          autoComplete="off"
+          autoCapitalize="none"
+          spellCheck={false}
+        />
+      </AddRow>
+      {found && found.apps.length === 0 && <p className="muted" role="status">Nothing on {dir} matches “{found.q}”.</p>}
+      {found && found.apps.length > 0 && (
+        <>
+          <ul className="found-apps" aria-label={`Apps on ${dir}`}>
+            {found.apps.map((a) => (
+              <li key={a.uri}>
+                <div className="break">
+                  <b>{a.name}</b>
+                  {a.tagline && <div className="small muted">{a.tagline}</div>}
+                </div>
+                <button type="button" className="btn sm" aria-label={`Review ${a.name}`} disabled={pick.busy} onClick={() => pick.run(a)}>
+                  Review
+                </button>
+              </li>
+            ))}
+          </ul>
+          <ErrorNotice error={pick.error} />
+          <p className="small muted">Being listed doesn't mean an app suits this account. Try it yourself first.</p>
+        </>
+      )}
+    </div>
+  )
+}
+
 /** What one app may do: a tick for each blocked thing it asks for, or everything. */
 function AppRules({
   v,
   clientId,
   current,
+  listed,
   onDone,
   onCancel,
 }: {
   v: ManagedView
   clientId: string
   current?: ManagedApp
+  /** The listing it was picked from. */
+  listed?: ListedApp
   onDone: () => void
   onCancel: () => void
 }) {
@@ -380,6 +454,11 @@ function AppRules({
       <p>
         It calls itself <b>{name}</b> and comes from <b>{appHost(clientId)}</b>.
       </p>
+      {listed && listed.name.toLowerCase() !== name.toLowerCase() && (
+        <Notice>
+          You picked {listed.name}, which signs in as {name}. Allowing it allows everything else that signs in as {name} too.
+        </Notice>
+      )}
       {!worksWithFullAccess ? (
         <Notice kind="warn">It asks only for full control of the account, which a managed account never gives. It can't be used here.</Notice>
       ) : (

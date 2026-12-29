@@ -151,6 +151,9 @@ pub struct Config {
     pub managed_accounts_full_access_apps: Vec<String>,
     /// What a new one starts out with blocked (`oauth::narrow::Entry`).
     pub managed_accounts_blocked: Vec<String>,
+    /// Where their controllers find apps by name, such as
+    /// https://atstore.fyi (`fyi.atstore.directory.*`).
+    pub app_directory: Option<String>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -387,6 +390,7 @@ impl Default for Config {
             managed_accounts_apps: Vec::new(),
             managed_accounts_full_access_apps: Vec::new(),
             managed_accounts_blocked: Vec::new(),
+            app_directory: None,
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

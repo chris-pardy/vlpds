@@ -1683,6 +1683,25 @@ table.data tr.has-alert td {
 .add-row > .hint {
   color: var(--ink2);
 }
+.found-apps {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  max-width: 40rem;
+}
+.found-apps li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 0;
+}
+.found-apps li + li {
+  border-top: 1px solid var(--rule);
+}
+.found-apps .btn {
+  flex: none;
+}
 .add-row-error {
   display: flex;
   gap: 6px;

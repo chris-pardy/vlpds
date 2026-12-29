@@ -5,7 +5,9 @@
 //!   an address is mailed, once per app until it is answered;
 //! - **a preview** of an app before allowing it: its name, which of the
 //!   account's blocked entries it asks for (the only ones worth lifting for
-//!   it), and whether it would work.
+//!   it), and whether it would work;
+//! - **finding** an app by name in the server's directory (`app_directory`),
+//!   for the `client_id` to preview.
 
 use super::cas::{Cond, Op};
 use super::controlled::ControllerAuth;
@@ -18,11 +20,14 @@ use serde::Serialize;
 pub(super) const ROW: &str = "managed-asks";
 const MAX_ASKS: usize = 20;
 const CAS_ROUNDS: usize = 8;
+const MAX_TERM: usize = 100;
 
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/xrpc/vlpds.account.previewManagedApp", get(preview))
         .route("/xrpc/vlpds.account.dismissManagedAsk", post(dismiss))
+        .route("/xrpc/vlpds.account.searchManagedApps", get(search))
+        .route("/xrpc/vlpds.account.getListedApp", get(listed))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,4 +159,41 @@ async fn preview(
         "wantsEverything": c.scopes.iter().any(|s| s == "transition:generic"),
         "worksWithFullAccess": could_allow(&app, &c, &scope),
     })))
+}
+
+#[derive(Deserialize)]
+struct SearchQ {
+    account: String,
+    q: String,
+}
+
+/// Both take the account so that only a controller's searches are passed on.
+async fn search(
+    State(app): AppState,
+    ControllerAuth(caller): ControllerAuth,
+    Query(q): Query<SearchQ>,
+) -> XResult<Json<J>> {
+    enabled(&app)?;
+    need_managed(&super::managed::controlled_account(&app, &caller, &q.account).await?.1)?;
+    let term = q.q.trim();
+    if term.is_empty() || term.len() > MAX_TERM {
+        return Err(XrpcError::bad("InvalidRequest", "search for an app by a part of its name"));
+    }
+    Ok(Json(json!({ "apps": super::app_directory::search(&app, term).await? })))
+}
+
+#[derive(Deserialize)]
+struct ListedQ {
+    account: String,
+    uri: String,
+}
+
+async fn listed(
+    State(app): AppState,
+    ControllerAuth(caller): ControllerAuth,
+    Query(q): Query<ListedQ>,
+) -> XResult<Json<J>> {
+    enabled(&app)?;
+    need_managed(&super::managed::controlled_account(&app, &caller, &q.account).await?.1)?;
+    Ok(Json(json!({ "clientId": super::app_directory::client_id(&app, &q.uri).await? })))
 }

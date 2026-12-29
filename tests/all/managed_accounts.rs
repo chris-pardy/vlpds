@@ -718,3 +718,110 @@ async fn the_account_asks_for_an_app_and_its_controller_answers() {
     let j = s.bearer(&parent.jwt, "vlpds.account.listControlledAccounts", false, None).await.1;
     assert_eq!((&j["mayManage"], &j["accounts"][0]["managed"]), (&json!(true), &json!(true)), "{j}");
 }
+
+const LISTING: &str = "at://did:plc:dir/fyi.atstore.listing.detail";
+
+/// An app directory listing `id` as "Bird Game" (`…/bird`) and two apps
+/// without a client_id. What it was asked, too.
+async fn directory(id: &str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use axum::{extract::RawQuery, http::StatusCode, routing::get, Json, Router};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let (log, id) = (seen.clone(), id.to_string());
+    let search = get(async move |RawQuery(q): RawQuery| {
+        log.lock().unwrap().push(q.unwrap_or_default());
+        Json(json!({"listings": [
+            {"uri": format!("{LISTING}/bird"), "name": "Bird Game", "tagline": "Fly", "iconUrl": "https://x.example/i"},
+            {"uri": format!("{LISTING}/phone"), "name": "Phone Game", "tagline": ""},
+            {"name": "No URI"},
+        ]}))
+    });
+    let auth = get(async move |RawQuery(q): RawQuery| {
+        let q = q.unwrap_or_default();
+        let how = |m: &str, id: Option<&str>| (StatusCode::OK, Json(json!({"authMethod": m, "clientMetadataUrl": id})));
+        match q.rsplit("%2F").next().unwrap() {
+            "bird" => how("oauth", Some(&id)),
+            "phone" => how("unsupported_mobile", None),
+            "old" => how("app_password", None),
+            "down" => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "secret detail"}))),
+            _ => (StatusCode::NOT_FOUND, Json(json!({"error": "ListingNotFound"}))),
+        }
+    });
+    let router = Router::new()
+        .route("/xrpc/fyi.atstore.directory.searchListings", search)
+        .route("/xrpc/fyi.atstore.directory.getListingAuth", auth);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    (base, seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_finds_an_app_in_the_directory() {
+    let id = web_app(BOTH).await;
+    let (base, seen) = directory(&id).await;
+    // a trailing slash is fine
+    let s = server(|c| c.app_directory = Some(format!("{base}/"))).await;
+    let parent = create_account(&s, "parent").await;
+    let stranger = create_account(&s, "stranger").await;
+    let kid = managed(&s, &parent).await;
+    assert_eq!(view_of(&s, &parent, &kid).await["appDirectory"], "127.0.0.1");
+    let find = async |who: &Account, q: &str| {
+        let nsid = format!("vlpds.account.searchManagedApps?account={}&q={q}", kid.did);
+        s.bearer(&who.jwt, &nsid, false, None).await
+    };
+    let listed = async |who: &Account, rkey: &str| {
+        let nsid = format!("vlpds.account.getListedApp?account={}&uri={LISTING}/{rkey}", kid.did);
+        s.bearer(&who.jwt, &nsid, false, None).await
+    };
+
+    // only what the page shows, and only listings that can be picked
+    let (st, j) = find(&parent, "%20bird%20%26%20co").await;
+    assert_eq!(st, 200, "{j}");
+    let want = json!([
+        {"uri": format!("{LISTING}/bird"), "name": "Bird Game", "tagline": "Fly"},
+        {"uri": format!("{LISTING}/phone"), "name": "Phone Game"},
+    ]);
+    assert_eq!(j["apps"], want);
+    // the directory gets the words and nothing about who asked
+    assert_eq!(*seen.lock().unwrap(), ["q=bird+%26+co&limit=10"]);
+
+    // picked, previewed, allowed: the app signs in
+    let (st, j) = listed(&parent, "bird").await;
+    assert_eq!((st, &j["clientId"]), (200, &json!(id)), "{j}");
+    assert_eq!(preview(&s, &parent, &kid, &id).await.1["asksFor"], json!([POST]));
+    set_app(&s, &parent, &kid, &id, "limited", &[]).await;
+    let key = DpopKey::new();
+    assert_eq!(sign_in(&s, &flow(&id, BOTH, &key), &kid).await.2 .0, 200);
+
+    // the ones that can't be
+    for (rkey, st, error) in [
+        ("phone", 400, "NoClientId"),
+        ("old", 400, "NoClientId"),
+        ("gone", 400, "ListingNotFound"),
+        ("down", 502, "UpstreamFailure"),
+    ] {
+        let (got, j) = listed(&parent, rkey).await;
+        assert_eq!((got, &j["error"]), (st, &json!(error)), "{rkey}: {j}");
+        assert!(!j.to_string().contains("secret detail"), "{j}");
+    }
+
+    // nobody else searches through this server, and not for nothing
+    let n = seen.lock().unwrap().len();
+    assert_eq!(find(&stranger, "bird").await.0, 400);
+    assert_eq!(listed(&stranger, "bird").await.0, 400);
+    assert_eq!(
+        s.bearer("", &format!("vlpds.account.searchManagedApps?account={}&q=a", kid.did), false, None).await.0,
+        401
+    );
+    assert_eq!(find(&parent, "%20").await.0, 400);
+    assert_eq!(find(&parent, &"a".repeat(101)).await.0, 400);
+    assert_eq!(seen.lock().unwrap().len(), n);
+
+    // a server without one
+    let s = server(|_| {}).await;
+    let parent = create_account(&s, "parent").await;
+    let kid = managed(&s, &parent).await;
+    assert!(view_of(&s, &parent, &kid).await["appDirectory"].is_null());
+    let nsid = format!("vlpds.account.searchManagedApps?account={}&q=bird", kid.did);
+    assert_eq!(s.bearer(&parent.jwt, &nsid, false, None).await.0, 501);
+}
