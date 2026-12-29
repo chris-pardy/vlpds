@@ -136,7 +136,7 @@ pub(super) async fn controlled_by(app: &App, controller: &str) -> XResult<Vec<Ac
     Ok(out)
 }
 
-async fn limit_override(app: &App, controller: &str) -> XResult<Option<u32>> {
+pub(super) async fn limit_override(app: &App, controller: &str) -> XResult<Option<u32>> {
     get_json::<u32>(app, &index_routing(controller), LIMIT).await
 }
 

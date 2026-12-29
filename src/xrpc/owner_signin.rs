@@ -16,7 +16,7 @@
 //!   goes on to pick one of its characters here.
 //! - The owner's confirmed email is kept, for its characters' mail, as
 //!   `p/_controls:{did}\0contact` (only for a DID that controls accounts
-//!   here).
+//!   here, or that the operator lets create managed ones: [`welcome`]).
 //!
 //! - **Groups (`--groups`).** The same sign-in, for a join link's page
 //!   ([`Purpose::Join`]) or leaving a group here ([`Purpose::Leave`]), by
@@ -803,10 +803,18 @@ async fn exchange(app: &App, st: &OwnerState, code: &str) -> Result<RemoteToken,
     Ok(t)
 }
 
-/// Only for a DID that controls accounts here: nobody else's address is kept.
+/// Whether an owner elsewhere has something to do here: accounts it
+/// controls, or the operator's leave to create managed ones (`managed`),
+/// the first included.
+async fn welcome(app: &App, did: &str) -> XResult<bool> {
+    Ok(!super::controlled::controlled_by(app, did).await?.is_empty()
+        || super::managed::may_create_elsewhere(app, did).await?)
+}
+
+/// Only for a DID that is [`welcome`]: nobody else's address is kept.
 async fn remember_contact(app: &App, did: &str, email: Option<String>) {
     let Some(email) = email else { return };
-    if super::controlled::controlled_by(app, did).await.map(|v| v.is_empty()).unwrap_or(true) {
+    if !welcome(app, did).await.unwrap_or(false) {
         return;
     }
     let row = json!({"email": email, "at": ou::now_secs()});
@@ -990,7 +998,7 @@ async fn create_owner_session(State(app): AppState, headers: HeaderMap) -> XResu
         return Err(none());
     }
     let handle = a.remote_handle.clone().unwrap_or_default();
-    if super::controlled::controlled_by(&app, &a.did).await?.is_empty() {
+    if !welcome(&app, &a.did).await? {
         let host = reqwest::Url::parse(&app.public_url).ok().and_then(|u| u.host_str().map(String::from));
         return Err(XrpcError::bad("NoAccounts", format!("@{handle} has no accounts on {}", host.unwrap_or_default())));
     }

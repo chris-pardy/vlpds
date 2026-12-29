@@ -353,6 +353,12 @@ pub(super) async fn approved(app: &App, controller: &str) -> XResult<bool> {
     Ok(get_json::<bool>(app, &index_routing(controller), APPROVED).await?.unwrap_or(false))
 }
 
+/// Whether `controller`, hosted elsewhere, may create managed accounts:
+/// approved, and with a limit from the operator (`controlled`).
+pub(super) async fn may_create_elsewhere(app: &App, controller: &str) -> XResult<bool> {
+    Ok(approved(app, controller).await? && super::controlled::limit_override(app, controller).await?.is_some())
+}
+
 pub(super) async fn need_approved(app: &App, controller: &str) -> XResult<()> {
     enabled(app)?;
     match approved(app, controller).await? {

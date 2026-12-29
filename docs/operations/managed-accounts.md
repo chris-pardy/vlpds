@@ -52,6 +52,19 @@ an account that exists.
 Turning `--managed-accounts` off again doesn't lift anything: managed accounts can't sign in until
 it's back on.
 
+### Controllers on other servers
+
+A controller can be hosted anywhere: it signs in to this server's account page
+[through its own server](controlled-accounts.md#signing-in-to-apps-from-another-server) and its
+managed accounts are here. The operator gives it two things, by DID, and without both it can't
+create any (nor sign in here, if it has no accounts here yet):
+
+- approval, `vlpds.admin.setManagedAccountApproval { did, approved: true }` (not needed with
+  `--managed-accounts-open`);
+- how many accounts it may have, `vlpds.admin.setControlledAccountLimit { did, limit }`.
+
+Mail about its accounts goes to the address its own server says is confirmed.
+
 ## The rules
 
 **Apps** are allowed one by one, by exact `client_id` (the URL of the app's client metadata, whose

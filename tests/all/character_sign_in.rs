@@ -233,6 +233,10 @@ async fn a_character_fails_sign_in_like_any_account() {
 
 /// Two servers on one PLC: `here` hosts the characters, `there` their owner.
 async fn two_servers() -> (Srv, Srv) {
+    two_servers_with(|_| {}).await
+}
+
+async fn two_servers_with(f: impl FnOnce(&mut vlpds::server::Config)) -> (Srv, Srv) {
     use std::sync::Arc;
     let plc = vlpds::plc::mock::MockPlc::start().await;
     let rot = Arc::new(vlatproto::crypto::Keypair::generate());
@@ -241,6 +245,7 @@ async fn two_servers() -> (Srv, Srv) {
         crate::common::use_plc(c, u1, r1);
         c.controlled_accounts = true;
         c.admin_token = "t0ken".into();
+        f(c);
     })
     .await;
     let (u2, r2) = (plc.url.clone(), rot.clone());
@@ -430,4 +435,78 @@ async fn an_owner_on_another_server_uses_the_account_page() {
     let (st, _) =
         here.bearer(&tok, "vlpds.account.createControlledAccount", true, Some(json!({"handle": "x.vlpds.test"}))).await;
     assert_ne!(st, 200);
+}
+
+/// Signs `owner` in to `here`'s account page through its own server; what
+/// createOwnerSession answers.
+async fn owner_session(here: &Srv, there: &Srv, owner: &Account) -> (u16, J) {
+    let mut b = Browser::default();
+    let (st, h, body) = b.get(here, &format!("{}/oauth/owner/start?identifier={}", here.base, enc(&owner.did))).await;
+    assert_eq!(st, 303, "{body}");
+    let mut b2 = Browser::default();
+    let (_, _, html) = b2.get(there, h.get("location").unwrap().to_str().unwrap()).await;
+    let ru = hidden_field(&html, "request_uri").unwrap();
+    let (_, _, html) = b2.sign_in(there, &ru, &csrf_of(&html), &owner.handle, PASSWORD).await;
+    let form =
+        [("request_uri", ru.as_str()), ("csrf", &csrf_of(&html)), ("did", owner.did.as_str()), ("action", "allow")];
+    let (_, h, body) = b2.post(there, "/oauth/authorize/consent", &form).await;
+    let back = h.get("location").unwrap_or_else(|| panic!("{body}")).to_str().unwrap().to_string();
+    assert_eq!(b.get(here, &back).await.0, 303);
+    let r = here.http.post(format!("{}/xrpc/vlpds.account.createOwnerSession", here.base));
+    let r = r.header("sec-fetch-site", "same-origin").header("cookie", b.cookie.clone().unwrap()).send().await.unwrap();
+    (r.status().as_u16(), r.json().await.unwrap())
+}
+
+/// Managed accounts: a controller elsewhere the operator approved comes in
+/// with no account here, to create its first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approved_owner_on_another_server_creates_its_first_managed_account() {
+    let (here, there) = two_servers_with(|c| c.managed_accounts = true).await;
+    let owner = create_account(&there, "remote").await;
+    there.bearer(&owner.jwt, "com.atproto.server.requestEmailConfirmation", true, Some(json!({}))).await;
+    let token = dev_mail_token(&there, "remote@example.com", "confirm_email").await;
+    let body = json!({"email": "remote@example.com", "token": token});
+    assert_eq!(there.bearer(&owner.jwt, "com.atproto.server.confirmEmail", true, Some(body)).await.0, 200);
+    let contact = async || here.app.get_private(&format!("_controls:{}", owner.did), "contact").await.ok().flatten();
+
+    // neither grant, or one alone: turned away, and no address kept
+    let approval = |yes: bool| json!({"did": owner.did, "approved": yes});
+    let limit = |n: Option<u32>| json!({"did": owner.did, "limit": n});
+    let no = async || {
+        let (st, j) = owner_session(&here, &there, &owner).await;
+        assert_eq!((st, &j["error"]), (400, &json!("NoAccounts")), "{j}");
+        assert!(contact().await.is_none());
+    };
+    no().await;
+    assert_eq!(admin(&here, "vlpds.admin.setManagedAccountApproval", approval(true)).await.0, 200);
+    no().await;
+    assert_eq!(admin(&here, "vlpds.admin.setManagedAccountApproval", approval(false)).await.0, 200);
+    assert_eq!(admin(&here, "vlpds.admin.setControlledAccountLimit", limit(Some(1))).await.0, 200);
+    no().await;
+
+    // both: in, with nothing here yet
+    assert_eq!(admin(&here, "vlpds.admin.setManagedAccountApproval", approval(true)).await.0, 200);
+    let (st, s) = owner_session(&here, &there, &owner).await;
+    assert_eq!((st, &s["did"], &s["remoteOwner"]), (200, &json!(owner.did), &json!(true)), "{s}");
+    let tok = s["accessJwt"].as_str().unwrap();
+    let (_, j) = here.bearer(tok, "vlpds.account.listControlledAccounts", false, None).await;
+    assert_eq!((&j["accounts"], &j["mayManage"], &j["limit"]), (&json!([]), &json!(true), &json!(1)), "{j}");
+
+    // it creates one, sets it up, and is where its mail goes
+    let create = |handle: &str| json!({"handle": handle, "managed": true});
+    let nsid = "vlpds.account.createControlledAccount";
+    let (st, kid) = here.bearer(tok, nsid, true, Some(create("wren.vlpds.test"))).await;
+    assert_eq!((st, &kid["controllers"]), (200, &json!([owner.did])), "{kid}");
+    let of = json!({"account": kid["did"]});
+    let (st, j) = here.bearer(tok, "vlpds.account.createManagedSetupLink", true, Some(of.clone())).await;
+    assert!(st == 200 && j["url"].is_string(), "{j}");
+    let (st, j) = here.bearer(tok, "vlpds.account.createControlledSession", true, Some(of)).await;
+    assert_eq!((st, &j["did"]), (200, &kid["did"]), "{j}");
+    let row: J = serde_json::from_slice(&contact().await.expect("its email is kept")).unwrap();
+    assert_eq!(row["email"], json!("remote@example.com"));
+
+    // no more than its limit; approval withdrawn, it still reaches the one it has
+    assert_eq!(here.bearer(tok, nsid, true, Some(create("two.vlpds.test"))).await.1["error"], "ControlledAccountLimit");
+    assert_eq!(admin(&here, "vlpds.admin.setManagedAccountApproval", approval(false)).await.0, 200);
+    assert_eq!(owner_session(&here, &there, &owner).await.0, 200);
 }

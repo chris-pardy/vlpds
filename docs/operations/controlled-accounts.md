@@ -175,11 +175,13 @@ that started it). That gives an **owner session**: a token good for two hours th
 `listControlledAccounts` and `createControlledSession` accept (the latter returning a full session
 of a character, as for an owner here, since the owner just signed in interactively). The page then
 works as the first character, and the **Acting as** switcher lists only characters: there's no
-account here to be "you", and no new characters.
+account here to be "you", and no new characters. An owner with no accounts here is turned away,
+unless the operator lets it have [managed accounts](managed-accounts.md#controllers-on-other-servers):
+then the page starts with creating the first.
 
 The owner's email, when its server says it's confirmed, is kept for its characters' mail as
 `p/_controls:{owner}\0contact`, refreshed at each such sign-in, and only for a DID that controls
-accounts here. It is never a character's own email.
+accounts here or may create managed ones. It is never a character's own email.
 
 ## Where their mail goes
 

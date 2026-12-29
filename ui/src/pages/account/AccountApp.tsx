@@ -73,18 +73,37 @@ function SignedIn({ p }: { p: string }) {
   const managed = useLoad(serverRunsManaged, []).data
   const groups = useLoad(serverRunsGroups, []).data
   const asCharacter = useActingAsCharacter()
-  // an owner on another server has no account here: it works as one of its characters
+  // an owner on another server has no account here: it works as one of its characters, or
+  // (approved for managed accounts, none yet) starts with Managed accounts
   const remoteOwner = !!useOwnerSession()?.remoteOwner
   const [startErr, setStartErr] = useState<unknown>()
+  const [first, setFirst] = useState(false)
   useEffect(() => {
     if (!remoteOwner || asCharacter) return
     listCharacters()
       .then((r) => {
         if (r.accounts[0]) return switchTo(r.accounts[0].did)
+        if (r.mayManage) return setFirst(true)
         throw new Error('You have no characters on this server.')
       })
       .catch(setStartErr)
   }, [remoteOwner, asCharacter])
+  if (remoteOwner && !asCharacter && first) {
+    const m = match('/account/managed/:did', p)
+    return (
+      <>
+        <Topbar where="Account">
+          <button type="button" className="btn sm" onClick={() => signOut().then(() => navigate('/account'))}>
+            Sign out
+          </button>
+        </Topbar>
+        <main className="content" id="main">
+          {m ? <ManagedPage key={m.did} did={m.did!} /> : <ManagedHome />}
+          <BrandFooter />
+        </main>
+      </>
+    )
+  }
   if (remoteOwner && !asCharacter)
     return startErr ? (
       <main className="content" id="main">
