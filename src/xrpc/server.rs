@@ -1122,6 +1122,10 @@ pub(super) async fn create_session_tokens_for(
     controller: Option<String>,
 ) -> XResult<(String, String)> {
     use super::cas::{Cond, Op};
+    // a managed account has no session but its apps' and its controllers'
+    if controller.is_none() && !takendown {
+        super::managed::refuse_legacy(&super::internal::account_anywhere(app, did).await?)?;
+    }
     let family = new_family_id();
     let rid = random_hex(24);
     let scope = if takendown { SCOPE_TAKENDOWN } else { access_scope(&ap) };
@@ -1481,6 +1485,9 @@ pub(super) struct CreateAccountIn {
     /// created with no password and no email.
     #[serde(skip)]
     pub controllers: Option<Vec<String>>,
+    /// A managed account's rules (xrpc::managed).
+    #[serde(skip)]
+    pub managed: Option<J>,
     /// Genesis records (path, cid, bytes), e.g. a controlled account's profile.
     #[serde(skip)]
     pub genesis: Vec<(String, Cid, Bytes)>,
@@ -1637,6 +1644,7 @@ async fn create_account_checked(
     }
     let federated = inp.federated.clone();
     let controllers = inp.controllers.clone();
+    let managed = inp.managed.clone();
     let passkey = inp.passkey.clone();
     let prehashed = inp.password_hash.clone();
     let group = inp.group.clone();
@@ -1883,6 +1891,9 @@ async fn create_account_checked(
     }
     if let Some(c) = &controllers {
         set_extra(&mut acct, super::controlled::CONTROLLERS, json!(c));
+    }
+    if let Some(m) = managed {
+        set_extra(&mut acct, super::managed::MANAGED, m);
     }
     if passkey.is_some() {
         set_extra(&mut acct, "passkeys", json!(1));
@@ -2471,6 +2482,7 @@ async fn create_app_password(
     if is_takendown_account(&acct) {
         return Err(takedown_error());
     }
+    super::managed::refuse_legacy(&acct)?;
     let name = inp.name.trim().to_string();
     if name.is_empty() || name.len() > 256 || name.contains('\0') {
         return Err(invalid_request("Invalid app password name"));
@@ -3684,6 +3696,7 @@ async fn get_service_auth(State(app): AppState, Auth(creds): Auth, Query(q): Que
         }
     }
     let acct = app.account(&did).await?;
+    super::managed::check_service_auth(&acct, &creds, lxm)?;
     if is_takendown_account(&acct) && lxm != Some("com.atproto.server.createAccount") {
         return Err(bad_scope());
     }

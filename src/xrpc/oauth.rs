@@ -6,6 +6,7 @@ use super::authn::Credentials;
 use super::*;
 use crate::oauth::client::{self, Client, ClientAuth, ClientCredentials};
 use crate::oauth::jose::{self, DpopError, DpopNonces, DpopProof, ServerKey};
+use crate::oauth::narrow::Narrowed;
 use crate::oauth::scopes::{is_atproto_did, is_atproto_oauth_scope};
 use crate::oauth::store::{self, AuthParams, Device, DeviceAccount, RequestData, Session};
 use crate::oauth::util::{self as ou, now_secs};
@@ -1224,6 +1225,10 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
     if let Some(member) = flow.req.member.clone() {
         return group_consent_step(app, flow, &acct, &member).await;
     }
+    let limited = match managed_request(app, &flow, &acct).await {
+        Ok(n) => n.filter(|n| !n.withheld.is_empty()),
+        Err(r) => return *r,
+    };
     let required = match consent_required(app, &flow, did).await {
         Ok(r) => r,
         Err(e) => return server_error_page(app, "Authorization failed", &e.description),
@@ -1244,12 +1249,26 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
             return server_error_page(app, "Authorization failed", &e.description);
         }
     }
-    let rows = rollup::rows(&rollup::Request {
-        scope: &flow.req.params.scope,
-        sets: &sets,
-        client_id: &flow.client.id,
-        loopback: flow.client.loopback,
-        names: names.as_ref(),
+    let rows_of = |scope: &str, sets: &[_]| {
+        rollup::rows(&rollup::Request {
+            scope,
+            sets,
+            client_id: &flow.client.id,
+            loopback: flow.client.loopback,
+            names: names.as_ref(),
+        })
+    };
+    // a managed account's rules cut the request: what they leave, spelled out
+    let rows = match &limited {
+        Some(n) => rows_of(&n.scope(), &[]),
+        None => rows_of(&flow.req.params.scope, &sets),
+    };
+    let withheld_rows = limited.as_ref().map(|n| rows_of(&n.withheld.join(" "), &[])).unwrap_or_default();
+    let limited = limited.as_ref().map(|n| ui::Limited {
+        member_handle: None,
+        why: "Not granted, as this account's rules don't allow it:",
+        withheld: &n.withheld,
+        withheld_rows: &withheld_rows,
     });
     let csrf = flow.csrf(app);
     let name = server_name(app);
@@ -1261,9 +1280,42 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
         },
         None => None,
     };
-    let body =
-        ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), did, &acct.handle, owner.as_deref(), None, &rows);
+    let ctx = flow.ctx(&csrf, &name);
+    let body = ui::consent(&app.config.brand, &ctx, did, &acct.handle, owner.as_deref(), limited.as_ref(), &rows);
     flow.page(app, body)
+}
+
+/// What a managed account's rules leave of the request (None: any other
+/// account), or the page that says it can't sign in to this app.
+async fn managed_request(app: &App, flow: &Flow, acct: &Account) -> Result<Option<Narrowed>, Box<Response>> {
+    use super::managed::{self, Verdict};
+    if !managed::is_managed(acct) {
+        return Ok(None);
+    }
+    let scope = &flow.req.params.scope;
+    let sets = lexicon::resolved(&lexicon::permission_sets_for_scope(app, scope).await);
+    let collections = match app.config.spaces {
+        true => space_collections(&space_names(app, scope, &sets, false).await),
+        false => Default::default(),
+    };
+    let scope = lexicon::concrete(scope, &sets, &collections, &acct.did, app.config.spaces);
+    let (title, why) = match managed::verdict(app, acct, &flow.client, flow.req.controller.is_some(), &scope) {
+        Ok(None) => return Ok(None),
+        Ok(Some(Verdict::Allowed(n))) => return Ok(Some(n)),
+        Ok(Some(Verdict::NotAllowed)) => {
+            (managed::NOT_ALLOWED, "This is a managed account. Whoever manages it chooses the apps it can use.")
+        }
+        Ok(Some(Verdict::NothingLeft)) => {
+            (managed::NOTHING_LEFT, "This app asks for more access than a managed account can give an app.")
+        }
+        Err(e) => return Err(Box::new(server_error_page(app, "Authorization failed", &e.message))),
+    };
+    let csrf = flow.csrf(app);
+    let name = server_name(app);
+    let body = ui::managed_refused(&app.config.brand, &flow.ctx(&csrf, &name), &acct.handle, title, why);
+    let mut r = flow.page(app, body);
+    *r.status_mut() = StatusCode::FORBIDDEN;
+    Err(Box::new(r))
 }
 
 fn not_a_member(app: &App, group_handle: &str) -> Response {
@@ -1323,7 +1375,12 @@ async fn group_consent_step(app: &App, flow: Flow, group: &Account, member: &str
     };
     let csrf = flow.csrf(app);
     let name = server_name(app);
-    let g = ui::GroupConsent { member_handle: &member_handle, withheld: &n.withheld, withheld_rows: &withheld_rows };
+    let g = ui::Limited {
+        member_handle: Some(&member_handle),
+        why: "Not granted, as your roles in the group don't allow it:",
+        withheld: &n.withheld,
+        withheld_rows: &withheld_rows,
+    };
     let body =
         ui::consent(&app.config.brand, &flow.ctx(&csrf, &name), &group.did, &group.handle, None, Some(&g), &rows);
     flow.page(app, body)
@@ -1444,6 +1501,13 @@ async fn authorize_create_group(State(app): AppState, headers: HeaderMap, body: 
 /// A login the account already approved for this client: with `--spaces`,
 /// its bare writing grants take the collections their types declare now.
 async fn approve_without_consent(app: &App, mut flow: Flow, did: &str) -> Response {
+    // prompt=none comes straight here: no page, so the app is told
+    if let Ok(acct) = account_any(app, did).await {
+        if managed_request(app, &flow, &acct).await.is_err() {
+            let _ = store::put_request(app, &flow.id, None).await;
+            return redirect_error(app, &flow.req.params, "access_denied", super::managed::NOT_ALLOWED);
+        }
+    }
     if app.config.spaces && flow.req.member.is_none() {
         let sets = lexicon::permission_sets_for_scope(app, &flow.req.params.scope).await;
         let names = space_names(app, &flow.req.params.scope, &lexicon::resolved(&sets), false).await;
@@ -3468,6 +3532,26 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
             Err(e) => return server_error_page(&app, "Authorization failed", &e.message),
         }
     }
+    // a managed account's: the rows were what its rules leave. With all of
+    // them ticked the request stays as asked (each token is cut to the rules
+    // of its time), else it is what was ticked.
+    if let Ok(acct) = account_any(&app, &did).await {
+        match managed_request(&app, &flow, &acct).await {
+            Ok(Some(n)) if !n.withheld.is_empty() => {
+                if let Some(ticked) = consent_rows(&body) {
+                    let left = n.scope();
+                    if rollup::granted_scope(&left, &ticked).as_deref() != Some(left.as_str()) {
+                        flow.req.params.scope = left;
+                    } else {
+                        crate::metrics::OAUTH_CONSENTS.with_label_values(&["full"]).inc();
+                        return issue_code(&app, flow, &did).await;
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(r) => return *r,
+        }
+    }
     let granted = match consent_rows(&body) {
         Some(ticked) => rollup::granted_scope(&flow.req.params.scope, &ticked),
         None => Some(flow.req.params.scope.clone()),
@@ -3687,6 +3771,17 @@ async fn issue_tokens(
         store::delete_session(app, &s.did, &s.id).await?;
         return Err(OAuthError::invalid_grant("Session expired"));
     }
+    // a managed account's: only for an app it may use, with what its rules
+    // leave of the scope (xrpc::managed)
+    let managed = match super::managed::issuing(app, client, s).await {
+        Ok(m) => m,
+        Err(e) => {
+            if e.error == "invalid_grant" {
+                store::delete_session(app, &s.did, &s.id).await?;
+            }
+            return Err(e);
+        }
+    };
     s.token_id = ou::random_id("tok-", 16);
     s.updated_at = now;
     s.expires_at = now + lifetime;
@@ -3708,6 +3803,12 @@ async fn issue_tokens(
     let access = keys(app).server.sign("at+jwt", &claims).map_err(|e| unavailable(&e.to_string()))?;
     if !store::put_session_if(app, s, guard).await? {
         return Err(OAuthError::invalid_grant("The session was revoked"));
+    }
+    if let Some(m) = managed {
+        if !super::managed::still_current(app, &s.did, &m).await? {
+            store::delete_session(app, &s.did, &s.id).await?;
+            return Err(OAuthError::invalid_grant("The account's rules changed: sign in again"));
+        }
     }
     let mut out = json!({
         "access_token": access,

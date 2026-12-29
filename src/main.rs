@@ -799,6 +799,31 @@ struct Args {
     /// Overridable per controller (vlpds.admin.setControlledAccountLimit).
     #[arg(long, env = "VLPDS_CONTROLLED_ACCOUNTS_PER_CONTROLLER", default_value_t = 50)]
     controlled_accounts_per_controller: u32,
+    /// With --controlled-accounts: managed accounts, controlled accounts
+    /// that sign in to apps themselves (OAuth only), to the apps their
+    /// controllers allow and without the record types and methods they
+    /// block (docs/operations/managed-accounts.md).
+    #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS", requires = "controlled_accounts")]
+    managed_accounts: bool,
+    /// With --managed-accounts: any controller may have managed accounts.
+    /// Off: only those approved with vlpds.admin.setManagedAccountApproval.
+    #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS_OPEN")]
+    managed_accounts_open: bool,
+    /// With --managed-accounts: OAuth client_ids every managed account may
+    /// use, existing ones too, unless a controller removes one. List only
+    /// apps you vouch for.
+    #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS_APPS", value_delimiter = ',')]
+    managed_accounts_apps: Vec<String>,
+    /// Like --managed-accounts-apps, for apps the blocked list doesn't
+    /// apply to.
+    #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS_FULL_ACCESS_APPS", value_delimiter = ',')]
+    managed_accounts_full_access_apps: Vec<String>,
+    /// With --managed-accounts: what a new managed account can't do until a
+    /// controller changes it: record types it can't write
+    /// (app.bsky.feed.post, app.bsky.graph.*) and methods it can't call
+    /// (rpc:chat.bsky.*). Existing accounts keep their own list.
+    #[arg(long, env = "VLPDS_MANAGED_ACCOUNTS_BLOCKED", value_delimiter = ',', value_parser = blocked_entry)]
+    managed_accounts_blocked: Vec<String>,
     /// With --invite-required: each account earns one invite code per this
     /// many milliseconds of account age (at most 5 unused at a time),
     /// created when it calls getAccountInviteCodes (falls back to the
@@ -1705,6 +1730,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         require_email_confirmation: args.require_email_confirmation,
         controlled_accounts: args.controlled_accounts,
         controlled_accounts_per_controller: args.controlled_accounts_per_controller,
+        managed_accounts: args.managed_accounts,
+        managed_accounts_open: args.managed_accounts_open,
+        managed_accounts_apps: trimmed(&args.managed_accounts_apps),
+        managed_accounts_full_access_apps: trimmed(&args.managed_accounts_full_access_apps),
+        managed_accounts_blocked: trimmed(&args.managed_accounts_blocked),
         invite_interval: flag_or_env(&args.invite_interval_ms, "PDS_INVITE_INTERVAL")
             .map(|v| v.parse::<u64>().map(Duration::from_millis))
             .transpose()
@@ -1903,6 +1933,18 @@ fn brand_settings_with(args: &Args, env: impl Fn(&str) -> Option<String>) -> vlp
         privacy_policy_url: args.privacy_policy_url.clone(),
     }
     .with_fallbacks(env)
+}
+
+/// --managed-accounts-blocked.
+fn blocked_entry(s: &str) -> Result<String, String> {
+    match vlpds::oauth::narrow::Entry::parse(s) {
+        Some(_) => Ok(s.trim().to_string()),
+        None => Err("a record type (com.example.type, com.example.*) or a method (rpc:com.example.*)".into()),
+    }
+}
+
+fn trimmed(v: &[String]) -> Vec<String> {
+    v.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
 }
 
 /// Else the reference PDS's environment variable.

@@ -140,6 +140,17 @@ pub struct Config {
     pub controlled_accounts: bool,
     /// The default cap on accounts one controller creates (0: unlimited).
     pub controlled_accounts_per_controller: u32,
+    /// Controlled accounts that sign in to apps themselves, under rules
+    /// only their controllers change (docs/operations/managed-accounts.md).
+    pub managed_accounts: bool,
+    /// Any controller may have them; else those the operator approved.
+    pub managed_accounts_open: bool,
+    /// The apps (client_ids) each may use unless a controller removes them.
+    pub managed_accounts_apps: Vec<String>,
+    /// Likewise, with nothing blocked.
+    pub managed_accounts_full_access_apps: Vec<String>,
+    /// What a new one starts out with blocked (`oauth::narrow::Entry`).
+    pub managed_accounts_blocked: Vec<String>,
     /// None: accounts never earn codes.
     pub invite_interval: Option<Duration>,
     /// 0: from account creation.
@@ -371,6 +382,11 @@ impl Default for Config {
             require_email_confirmation: false,
             controlled_accounts: false,
             controlled_accounts_per_controller: 50,
+            managed_accounts: false,
+            managed_accounts_open: false,
+            managed_accounts_apps: Vec::new(),
+            managed_accounts_full_access_apps: Vec::new(),
+            managed_accounts_blocked: Vec::new(),
             invite_interval: None,
             invite_epoch_ms: 0,
             mod_service_did: None,

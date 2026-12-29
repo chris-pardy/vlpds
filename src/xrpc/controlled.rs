@@ -150,7 +150,7 @@ async fn limit(app: &App, controller: &str) -> XResult<(u32, Option<u32>)> {
 
 /// A controller: an account here (its own credentials), or (`Remote`) a
 /// DID elsewhere proven by a service JWT for the method.
-enum Caller {
+pub(super) enum Caller {
     Local(Credentials),
     Remote(String),
     /// An owner elsewhere that signed in at its own server for the account
@@ -160,7 +160,7 @@ enum Caller {
 
 /// A Bearer token with `lxm` is a service JWT for the method; anything else
 /// is the usual authentication.
-struct ControllerAuth(Caller);
+pub(super) struct ControllerAuth(pub(super) Caller);
 
 impl FromRequestParts<Arc<App>> for ControllerAuth {
     type Rejection = XrpcError;
@@ -225,6 +225,9 @@ struct CreateIn {
     /// The account's first app.bsky.actor.profile.
     display_name: Option<String>,
     description: Option<String>,
+    /// A managed account (xrpc::managed).
+    #[serde(default)]
+    managed: bool,
 }
 
 fn genesis_profile(inp: &CreateIn) -> XResult<Vec<(String, Cid, Bytes)>> {
@@ -266,6 +269,9 @@ async fn create_controlled_account(
         }
         Caller::Remote(did) | Caller::RemoteOwner(did) => did.clone(),
     };
+    if inp.managed {
+        super::managed::need_approved(&app, &controller).await?;
+    }
     let genesis = genesis_profile(&inp)?;
     // one creation per controller at a time on this node, so the count holds
     let e = super::server::ext(&app);
@@ -289,6 +295,7 @@ async fn create_controlled_account(
     let inp = super::server::CreateAccountIn {
         handle: inp.handle,
         controllers: Some(vec![controller.clone()]),
+        managed: inp.managed.then(|| super::managed::new_policy(&app)),
         genesis,
         ..Default::default()
     };
@@ -306,6 +313,7 @@ fn account_view(a: &Account) -> J {
         "did": a.did,
         "handle": a.handle,
         "controllers": controllers(a),
+        "managed": super::managed::is_managed(a),
         "createdAt": a.created_at,
         "active": a.status.is_none(),
     })
@@ -434,6 +442,9 @@ async fn set_account_controllers(
     }
     if !list.is_empty() && !controlled_by(&app, &acct.did).await?.is_empty() {
         return Err(bad("this account controls accounts, so it can't be controlled".into()));
+    }
+    if list.is_empty() && super::managed::is_managed(&acct) {
+        return Err(bad("a managed account needs a controller: end that first (updateManagedAccount)".into()));
     }
     let before = controllers(&acct);
     let added: Vec<String> = list.iter().filter(|c| !before.contains(c)).cloned().collect();

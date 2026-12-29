@@ -487,6 +487,41 @@ pub async fn permission_sets_cached_only(app: &App, scope: &str) -> Vec<(Include
 }
 
 /// The sets that resolved.
+/// `scope` as `did`'s token would have it, from what the consent screen
+/// already looked up: `include:` sets expanded, `self` resolved, bare space
+/// grants with their type's `collections`. What couldn't be looked up is
+/// left out.
+pub fn concrete(
+    scope: &str,
+    sets: &[(IncludeScope, J)],
+    collections: &BTreeMap<String, Vec<String>>,
+    did: &str,
+    spaces: bool,
+) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for s in scope.split(' ').filter(|s| !s.is_empty()) {
+        match IncludeScope::parse(s) {
+            Some(inc) => {
+                if let Some((_, set)) = sets.iter().find(|(i, _)| *i == inc) {
+                    out.extend(inc.to_permissions(set, spaces).iter().map(|p| p.to_scope_string()));
+                }
+            }
+            None => out.push(s.to_string()),
+        }
+    }
+    let one = |s: String| match Permission::parse(&s) {
+        Some(Permission::Space(p)) if spaces => {
+            let p = match p.needs_declaration() {
+                true => p.clone().with_default_collections(collections.get(&p.space_type)?),
+                false => p,
+            };
+            Some(Permission::Space(p.with_resolved_authority(did)).to_scope_string())
+        }
+        _ => Some(s),
+    };
+    out.into_iter().filter_map(one).collect::<Vec<_>>().join(" ")
+}
+
 pub fn resolved(sets: &[(IncludeScope, Result<J, String>)]) -> Vec<(IncludeScope, J)> {
     sets.iter().filter_map(|(i, s)| s.as_ref().ok().map(|j| (i.clone(), j.clone()))).collect()
 }

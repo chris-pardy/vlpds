@@ -1231,13 +1231,13 @@ pub fn consent(
     did: &str,
     handle: &str,
     owner: Option<&str>,
-    group: Option<&GroupConsent>,
+    limited: Option<&Limited>,
     rows: &[Row],
 ) -> String {
-    let who = match (owner, group) {
-        (_, Some(g)) => format!(
+    let who = match (owner, limited.and_then(|l| l.member_handle)) {
+        (_, Some(member)) => format!(
             "<p class=\"muted\">Signed in as <b>@{}</b>, acting for the group <b>@{}</b></p>",
-            e(g.member_handle),
+            e(member),
             e(handle)
         ),
         (Some(o), None) => format!(
@@ -1247,11 +1247,9 @@ pub fn consent(
         ),
         (None, None) => format!("<p class=\"muted\">Signed in as <b>@{}</b></p>", e(handle)),
     };
-    let withheld = match group.filter(|g| !g.withheld.is_empty()) {
+    let withheld = match limited.filter(|l| !l.withheld.is_empty()) {
         Some(g) => {
-            let mut w = String::from(
-                "<p class=\"lead\">Not granted, as your roles in the group don't allow it:</p><ul class=\"rows\">",
-            );
+            let mut w = format!("<p class=\"lead\">{}</p><ul class=\"rows\">", e(g.why));
             for r in g.withheld_rows {
                 let what = match r.summary.is_empty() {
                     true => e(&r.label),
@@ -1303,13 +1301,33 @@ pub fn consent(
     page(br, "Authorize access", &b)
 }
 
-/// A group's consent screen: who approves, and what of the request their
-/// roles don't hold (shown as not granted).
-pub struct GroupConsent<'a> {
-    pub member_handle: &'a str,
+/// A consent screen that can't grant all of the request, which it shows as
+/// not granted: a group's (what the approving member's roles don't hold) or
+/// a managed account's (what its rules block).
+pub struct Limited<'a> {
+    /// A group's: who approves.
+    pub member_handle: Option<&'a str>,
+    /// Why something isn't granted.
+    pub why: &'a str,
     pub withheld: &'a [String],
     /// `withheld` as consent rows, for plain words.
     pub withheld_rows: &'a [Row],
+}
+
+/// A managed account can't sign in to this app: it isn't one of its apps,
+/// or needs what its rules can't give.
+pub fn managed_refused(br: &Brand, ctx: &Ctx, handle: &str, title: &str, why: &str) -> String {
+    let b = format!(
+        "<h1>{}</h1>{}<p class=\"muted\">Signed in as <b>@{}</b></p><p>{}</p>\
+<form method=\"post\" action=\"/oauth/authorize/consent\">{}\
+<div class=\"row\"><button type=\"submit\" name=\"action\" value=\"deny\">Back to the app</button></div></form>",
+        e(title),
+        client_block(ctx),
+        e(handle),
+        e(why),
+        hidden(ctx),
+    );
+    page(br, title, &b)
 }
 
 /// `prompt=create` with `--groups`, for a request that asks to act as a

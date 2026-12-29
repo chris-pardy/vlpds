@@ -57,8 +57,10 @@ pub const AUDITED: &[(&str, &[&str])] = &[
     ("vlpds.admin.setControlledAccountLimit", &["controlled.limit"]),
     ("vlpds.admin.setCrawlers", &["crawlers.set"]),
     ("vlpds.admin.setFeatureLevel", &["feature_level.set"]),
+    ("vlpds.admin.setManagedAccountApproval", &["managed.approval"]),
     ("vlpds.admin.splitShard", &["shard.split"]),
     ("vlpds.admin.updateCase", &["case.update"]),
+    ("vlpds.admin.updateManagedAccount", &["managed.update"]),
     ("vlpds.admin.updateRateLimits", &["ratelimits.update"]),
     ("vlpds.admin.updateAppviewOverride", &["appviewOverride.update"]),
 ];

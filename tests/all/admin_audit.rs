@@ -67,6 +67,7 @@ async fn server(plc: &MockPlc) -> TestServer {
         c.plc.recovery_did_key = Some(Keypair::generate().did_key());
         c.cluster.as_mut().unwrap().node_id = NODE.into();
         c.controlled_accounts = true;
+        c.managed_accounts = true;
     })
     .await
 }
@@ -381,6 +382,21 @@ async fn every_audited_admin_write_names_its_operator() {
                 let (_, e) = audited(&s, "controlled.limit", 1, "admin", post(&s, nsid, body)).await;
                 assert_eq!(e[0]["subject"], account(&a.did));
                 assert_eq!(e[0]["detail"], json!({"limit": 200}));
+            }
+            "vlpds.admin.setManagedAccountApproval" => {
+                let body = json!({"did": a.did, "approved": true});
+                let (_, e) = audited(&s, "managed.approval", 1, "admin", post(&s, nsid, body)).await;
+                assert_eq!(e[0]["subject"], account(&a.did));
+                assert_eq!(e[0]["detail"], json!({"approved": true}));
+            }
+            "vlpds.admin.updateManagedAccount" => {
+                let (ctrl, kid) = (s.create_account("audmc").await, s.create_account("audmk").await);
+                let body = json!({"did": kid.did, "controllers": [ctrl.did]});
+                post(&s, "vlpds.admin.setAccountControllers", body).await;
+                let body = json!({"did": kid.did, "managed": true, "blocked": ["app.bsky.feed.*"]});
+                let (_, e) = audited(&s, "managed.update", 1, "admin", post(&s, nsid, body)).await;
+                assert_eq!(e[0]["subject"], account(&kid.did));
+                assert_eq!(e[0]["detail"], json!({"managed": true, "blocked": ["app.bsky.feed.*"], "app": null}));
             }
             "vlpds.admin.setFeatureLevel" => {
                 let st = s.xrpc.get("vlpds.admin.getClusterStatus", &[], &Auth::Admin).await.ok();

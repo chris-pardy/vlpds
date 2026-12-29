@@ -117,6 +117,7 @@ mod log_retention;
 mod mail_budget;
 mod mail_limits;
 mod maintenance_coverage;
+mod managed_accounts;
 mod memory_budget;
 mod migration;
 mod moderation;

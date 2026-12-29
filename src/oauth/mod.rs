@@ -43,6 +43,7 @@ pub mod client;
 pub mod gc;
 pub mod jose;
 pub mod lexicon;
+pub mod narrow;
 pub mod rollup;
 pub mod scopes;
 pub mod store;
