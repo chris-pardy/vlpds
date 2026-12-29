@@ -544,6 +544,36 @@ async fn group_target(req: Request) -> Result<(Request, Option<String>), Respons
     Ok((req, did))
 }
 
+/// A controller's method on a managed account (`crate::xrpc::managed`) runs
+/// at the owner of the account in its `account` input (a DID or handle; the
+/// query of a GET, else the body), not at the controller's.
+#[allow(clippy::result_large_err)]
+async fn managed_target(
+    router: &dyn Router,
+    app: Option<&crate::xrpc::App>,
+    req: Request,
+) -> Result<(Request, Option<String>), Response> {
+    let (req, account) = if req.method() != Method::POST {
+        let account = req.uri().query().unwrap_or("").split('&').find_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            (k == "account").then(|| percent_decode(v))
+        });
+        (req, account)
+    } else {
+        let (req, raw) = buffer(req).await?;
+        let b = routing_body(req.headers(), &raw);
+        let account = serde_json::from_slice::<BodyKeys>(&b).ok().and_then(|k| k.account.0.map(Cow::into_owned));
+        (req, account)
+    };
+    let did = match account {
+        Some(d) if d.starts_with("did:") => Some(d),
+        Some(h) => resolve_ident(router, app, &h).await,
+        None => None,
+    };
+    let did = did.or_else(|| token_sub(&req));
+    Ok((req, did))
+}
+
 #[allow(clippy::result_large_err)]
 async fn xrpc_target(
     router: &dyn Router,
@@ -559,6 +589,9 @@ async fn xrpc_target(
             || crate::xrpc::groups_links::GROUP_ROUTED.contains(&nsid))
     {
         return group_target(req).await;
+    }
+    if app.is_some_and(|a| a.config.managed_accounts) && crate::xrpc::managed::ACCOUNT_ROUTED.contains(&nsid) {
+        return managed_target(router, app, req).await;
     }
     if !nsid.starts_with("com.atproto.") && !nsid.starts_with("vlpds.") {
         // e.g. tools.ozone.moderation.getRepo?did= still routes by caller

@@ -395,3 +395,241 @@ async fn a_sign_in_without_a_page_follows_the_rules_too() {
         }
     }
 }
+
+// ---------------------------------------------------------------- the account's own sign-in
+
+use crate::common::webauthn::{Lie, SoftKey};
+use crate::passkeys::{attr, post_assertion};
+
+async fn setup_link(s: &Srv, parent: &Account, kid: &Account, name: &str) -> String {
+    let j = ok(s, parent, "vlpds.account.createManagedSetupLink", json!({"account": kid.did, "name": name})).await;
+    j["url"].as_str().unwrap().to_string()
+}
+
+/// What the setup page's script posts for a new passkey.
+fn registration(html: &str, key: &mut SoftKey, lie: &Lie, rk: &str) -> Vec<(String, String)> {
+    let opts = json!({
+        "rp": {"id": attr(html, "data-rp")},
+        "user": {"id": attr(html, "data-user")},
+        "challenge": attr(html, "data-challenge"),
+    });
+    let c = key.register(&opts, lie);
+    let r = &c["response"];
+    let hidden = |n: &str| attr(&html[html.find(&format!("name=\"{n}\"")).expect(n)..], "value");
+    [
+        ("id", hidden("id")),
+        ("t", hidden("t")),
+        ("method", "passkey-finish".into()),
+        ("cred_id", c["rawId"].as_str().unwrap().into()),
+        ("client_data", r["clientDataJSON"].as_str().unwrap().into()),
+        ("attestation", r["attestationObject"].as_str().unwrap().into()),
+        ("transports", "internal".into()),
+        ("rk", rk.into()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v))
+    .collect()
+}
+
+async fn finish(s: &Srv, form: &[(String, String)]) -> (u16, String) {
+    let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let (st, _, html) = Browser::default().post(s, "/oauth/managed-setup", &pairs).await;
+    (st, html)
+}
+
+async fn open(s: &Srv, url: &str) -> (u16, String) {
+    let (st, _, html) = Browser::default().get(s, url).await;
+    (st, html)
+}
+
+/// Sets `kid` up with a passkey through a link.
+async fn set_up(s: &Srv, parent: &Account, kid: &Account, name: &str) -> SoftKey {
+    let url = setup_link(s, parent, kid, name).await;
+    let (st, html) = open(s, &url).await;
+    assert_eq!(st, 200, "{html}");
+    let mut key = SoftKey::synced(&s.base);
+    let (st, html) = finish(s, &registration(&html, &mut key, &Lie::default(), "true")).await;
+    assert!(st == 200 && html.contains("This device is ready"), "{html}");
+    key
+}
+
+/// Signs in with the passkey alone; the page that follows.
+async fn passkey_sign_in(s: &Srv, f: &Flow<'_>, key: &mut SoftKey, ch: &Pkce) -> (Browser, String, Page) {
+    let ru = f.request_uri(s, ch, "s").await;
+    let mut b = Browser::default();
+    let (_, _, html) = b.authorize(s, f, &ru).await;
+    let csrf = csrf_of(&html);
+    let a = key.assert(&attr(&html, "data-challenge"), &Lie::default());
+    let hidden = [("request_uri", ru.as_str()), ("csrf", csrf.as_str())];
+    let p = post_assertion(s, &mut b, "/oauth/authorize/sign-in", &hidden, "passkey", &a).await;
+    (b, ru, p)
+}
+
+/// The account page's own passkey sign-in, which would be a full session.
+async fn passkey_session(s: &Srv, did: &str, key: &mut SoftKey) -> (u16, J) {
+    let (_, o) = s.bearer("", "vlpds.server.startPasskeySignIn", true, Some(json!({}))).await;
+    let a = key.assert(o["challenge"].as_str().unwrap(), &Lie::default());
+    s.bearer("", "vlpds.server.createPasskeySession", true, Some(json!({"did": did, "credential": a}))).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_setup_link_gives_the_account_a_passkey_for_its_apps() {
+    let s = server(|_| {}).await;
+    let parent = create_account(&s, "parent").await;
+    let kid = managed(&s, &parent).await;
+    let url = setup_link(&s, &parent, &kid, "Kitchen tablet").await;
+
+    // opening it spends nothing, and no other secret opens it
+    let (st, html) = open(&s, &url).await;
+    assert!(st == 200 && html.contains(&kid.handle), "{html}");
+    assert_eq!(open(&s, &url).await.0, 200);
+    let mut wrong = url.clone();
+    wrong.replace_range(url.len() - 4.., "AAAA");
+    assert_eq!(open(&s, &wrong).await.0, 400);
+
+    // a passkey that can't sign in by itself is no use here
+    for (lie, rk) in [(Lie { no_uv: true, ..Default::default() }, "true"), (Lie::default(), "false")] {
+        let form = registration(&html, &mut SoftKey::synced(&s.base), &lie, rk);
+        let (st, page) = finish(&s, &form).await;
+        assert!(st == 400 && page.contains("screen lock"), "{page}");
+    }
+    let lie = Lie { origin: Some("https://evil.example".into()), ..Default::default() };
+    let (st, page) = finish(&s, &registration(&html, &mut SoftKey::synced(&s.base), &lie, "true")).await;
+    assert!(st == 400 && page.contains("accepted"), "{page}");
+
+    // two devices at once with the one link: one passkey
+    let (mut k1, mut k2) = (SoftKey::synced(&s.base), SoftKey::synced(&s.base));
+    let (_, html2) = open(&s, &url).await;
+    let f1 = registration(&html, &mut k1, &Lie::default(), "true");
+    let f2 = registration(&html2, &mut k2, &Lie::default(), "true");
+    let ((st1, p1), (st2, p2)) = tokio::join!(finish(&s, &f1), finish(&s, &f2));
+    let mut both = [st1, st2];
+    both.sort_unstable();
+    assert_eq!(both, [200, 400], "{p1}\n{p2}");
+    let mut key = if st1 == 200 { k1 } else { k2 };
+    assert_eq!(open(&s, &url).await.0, 400);
+    let v = s.bearer(&parent.jwt, &format!("vlpds.account.getManagedAccount?account={}", kid.did), false, None).await.1;
+    assert_eq!(v["passkeys"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["passkeys"][0]["name"], "Kitchen tablet");
+    assert!(v["setupLink"].is_null(), "{v}");
+
+    // it signs in to an allowed app, under the rules
+    let id = web_app(BOTH).await;
+    let dk = DpopKey::new();
+    let f = flow(&id, BOTH, &dk);
+    assert_eq!(passkey_sign_in(&s, &f, &mut key, &pkce()).await.2 .0, 403, "not allowed yet");
+    set_app(&s, &parent, &kid, &id, "limited", &[]).await;
+    let ch = pkce();
+    let (mut b, ru, (st, _, html)) = passkey_sign_in(&s, &f, &mut key, &ch).await;
+    assert_eq!(st, 200, "{html}");
+    let form = [("request_uri", ru.as_str()), ("csrf", &csrf_of(&html)), ("did", &kid.did), ("action", "allow")];
+    let (st, h, html) = b.post(&s, "/oauth/authorize/consent", &form).await;
+    assert_eq!(st, 303, "{html}");
+    let code = location_params(&h).1["code"].clone();
+    let t = tokens(&exchange(&s, &f, &code, &ch, &[]).await);
+    assert_eq!(write(&s, &dk, &t.access, &kid.did, SAVE).await.status, 200);
+    assert_eq!(write(&s, &dk, &t.access, &kid.did, POST).await.status, 403);
+
+    // and to nothing that would be a full session
+    let (st, j) = passkey_session(&s, &kid.did, &mut key).await;
+    assert_eq!((st, &j["error"]), (401, &json!("OAuthRequired")), "{j}");
+
+    // removed by the controller: what it signed in to ends, and it's no use
+    let body = json!({"account": kid.did, "id": key.id_b64()});
+    let v = ok(&s, &parent, "vlpds.account.removeManagedPasskey", body).await;
+    assert_eq!(v["passkeys"], json!([]));
+    assert_eq!(write(&s, &dk, &t.access, &kid.did, SAVE).await.status, 401);
+    let (_, _, (st, _, html)) = passkey_sign_in(&s, &f, &mut key, &pkce()).await;
+    assert!(st == 401 && html.contains("Passkey not recognized"), "{html}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_controller_makes_a_setup_link_and_its_passkeys_end_with_the_rules() {
+    let s = server(|_| {}).await;
+    let parent = create_account(&s, "parent").await;
+    let stranger = create_account(&s, "stranger").await;
+    let kid = managed(&s, &parent).await;
+    let on = |a: &Account| json!({"account": a.did});
+    assert_eq!(call(&s, &stranger, "vlpds.account.createManagedSetupLink", on(&kid)).await.0, 400);
+    // not for an ordinary account, the controller's own included
+    let j = json!({"handle": format!("npc{}.vlpds.test", rand::random::<u32>())});
+    let npc = ok(&s, &parent, "vlpds.account.createControlledAccount", j).await;
+    let body = json!({"account": npc["did"]});
+    let (st, j) = call(&s, &parent, "vlpds.account.createManagedSetupLink", body).await;
+    assert_eq!((st, &j["error"]), (400, &json!("NotManaged")), "{j}");
+    assert_eq!(call(&s, &parent, "vlpds.account.createManagedSetupLink", on(&parent)).await.0, 400);
+
+    // a new link replaces the last; a revoked one is no use, even once open
+    let first = setup_link(&s, &parent, &kid, "").await;
+    let second = setup_link(&s, &parent, &kid, "").await;
+    assert_eq!(open(&s, &first).await.0, 400);
+    let (st, html) = open(&s, &second).await;
+    assert_eq!(st, 200);
+    let v = ok(&s, &parent, "vlpds.account.revokeManagedSetupLink", on(&kid)).await;
+    assert!(v["setupLink"].is_null());
+    let form = registration(&html, &mut SoftKey::synced(&s.base), &Lie::default(), "true");
+    assert_eq!(finish(&s, &form).await.0, 400);
+
+    // no longer managed: its passkey would be a full session, so it's gone,
+    // and a link opened before adds none
+    let mut key = set_up(&s, &parent, &kid, "Phone").await;
+    let url = setup_link(&s, &parent, &kid, "").await;
+    let (_, html) = open(&s, &url).await;
+    let body = json!({"account": kid.did, "managed": false});
+    ok(&s, &parent, "vlpds.account.setManaged", body).await;
+    let form = registration(&html, &mut SoftKey::synced(&s.base), &Lie::default(), "true");
+    assert_eq!(finish(&s, &form).await.0, 400);
+    let (st, j) = passkey_session(&s, &kid.did, &mut key).await;
+    assert_eq!((st, &j["error"]), (400, &json!("PasskeyRefused")), "{j}");
+    // nor do they come back with the rules
+    let v = ok(&s, &parent, "vlpds.account.setManaged", json!({"account": kid.did, "managed": true})).await;
+    assert_eq!(v["passkeys"], json!([]), "{v}");
+}
+
+/// On a cluster a controller's calls run where the managed account is, from
+/// whichever node, and so does its setup page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_and_setup_work_from_any_node() {
+    use crate::common::{balanced, cluster_node, owner_of};
+    use std::sync::Arc;
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let node = |id: &'static str| {
+        let store = store.clone();
+        cluster_node(id, store, 8, |c| {
+            c.controlled_accounts = true;
+            c.managed_accounts = true;
+            c.managed_accounts_open = true;
+        })
+    };
+    // an account is made on its controller's node: they part when a node
+    // joins and takes half the shards
+    let a = node("man-a").await;
+    let parent = a.create_account("parent").await;
+    let mut kids = Vec::new();
+    for i in 0..8 {
+        let handle = format!("ck{i}x{}.vlpds.test", rand::random::<u32>() % 100_000);
+        let body = json!({"handle": handle, "managed": true});
+        let r = a.xrpc.post("vlpds.account.createControlledAccount", &body, &parent.auth()).await.ok();
+        kids.push((r["did"].as_str().unwrap().to_string(), handle));
+    }
+    let b = node("man-b").await;
+    balanced(&[&a, &b]).await;
+    let home = |did: &str| owner_of(&[&a, &b], did).url.clone();
+    let (did, handle) = kids.into_iter().find(|(d, _)| home(d) != home(&parent.did)).expect("one on the other node");
+    for n in [&a, &b] {
+        for account in [&did, &handle] {
+            let body = json!({"account": account, "blocked": [POST]});
+            let v = n.xrpc.post("vlpds.account.setManagedBlocked", &body, &parent.auth()).await.ok();
+            assert_eq!(v["blocked"], json!([POST]));
+            let v = n.xrpc.get("vlpds.account.getManagedAccount", &[("account", account)], &parent.auth()).await.ok();
+            assert_eq!(v["did"], json!(did));
+        }
+        let body = json!({"account": did});
+        let j = n.xrpc.post("vlpds.account.createManagedSetupLink", &body, &parent.auth()).await.ok();
+        let q = j["url"].as_str().unwrap().split_once('?').unwrap().1.to_string();
+        for m in [&a, &b] {
+            let r = m.xrpc.http.get(format!("{}/oauth/managed-setup?{q}", m.url)).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+        }
+    }
+}

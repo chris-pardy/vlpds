@@ -69,7 +69,7 @@ fn keys(app: &App) -> &'static Keys {
     k
 }
 
-fn issuer(app: &App) -> String {
+pub(super) fn issuer(app: &App) -> String {
     app.public_url.trim_end_matches('/').to_string()
 }
 
@@ -160,6 +160,14 @@ pub async fn route_key(app: &App, path: &str, query: Option<&str>, headers: &Hea
                 }
             };
             did.or_else(|| request(p.get("request_uri")))
+        }
+        // the managed account the setup link is for
+        super::managed_setup::PATH => {
+            let q: HashMap<String, String> = match body.is_empty() {
+                true => ou::parse_form(query.unwrap_or("")).into_iter().collect(),
+                false => params(),
+            };
+            q.get("id").filter(|d| d.starts_with("did:")).cloned()
         }
         "/oauth/account/revoke" => params().remove("did").filter(|d| d.starts_with("did:")),
         // code -> its request row; refresh token -> its session's account
@@ -735,7 +743,7 @@ fn check_csrf_id(app: &App, headers: &HeaderMap, device_id: &str, scope: &str, t
 
 /// Fetch-Metadata and Origin, when the browser sends them, say this post
 /// came from one of this server's pages.
-fn same_origin_post(app: &App, headers: &HeaderMap) -> bool {
+pub(super) fn same_origin_post(app: &App, headers: &HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         if site != "same-origin" && site != "none" {
             return false;
@@ -761,7 +769,13 @@ fn redirect_source(redirect_uri: &str) -> Option<String> {
     }
 }
 
-fn html(app: &App, status: StatusCode, body: String, form_action: &[String], set_cookie: Option<&Device>) -> Response {
+pub(super) fn html(
+    app: &App,
+    status: StatusCode,
+    body: String,
+    form_action: &[String],
+    set_cookie: Option<&Device>,
+) -> Response {
     let mut r = (status, body).into_response();
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -781,7 +795,7 @@ pub(super) fn error_page(app: &App, status: StatusCode, title: &str, msg: &str) 
     html(app, status, ui::error(&app.config.brand, title, msg), &[], None)
 }
 
-fn server_error_page(app: &App, title: &str, msg: &str) -> Response {
+pub(super) fn server_error_page(app: &App, title: &str, msg: &str) -> Response {
     error_page(app, StatusCode::INTERNAL_SERVER_ERROR, title, msg)
 }
 
@@ -1825,7 +1839,7 @@ fn chooser_page(app: &App, flow: &Flow, accounts: &[(String, String)]) -> Respon
     flow.page(app, ui::chooser(&app.config.brand, &flow.ctx(&csrf, &name), accounts))
 }
 
-fn form_fields(body: &[u8]) -> HashMap<String, String> {
+pub(super) fn form_fields(body: &[u8]) -> HashMap<String, String> {
     ou::parse_form(std::str::from_utf8(body).unwrap_or("")).into_iter().collect()
 }
 
@@ -2538,7 +2552,7 @@ fn signup_provider_links(app: &App, flow: &Flow) -> Vec<ui::ProviderLink> {
         .collect()
 }
 
-fn set_signup_csp(app: &App, r: &mut Response, form_action: &[String]) {
+pub(super) fn set_signup_csp(app: &App, r: &mut Response, form_action: &[String]) {
     r.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_str(&ui::csp_signup(&app.config.brand, form_action)).unwrap(),

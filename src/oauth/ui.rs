@@ -1330,6 +1330,48 @@ pub fn managed_refused(br: &Brand, ctx: &Ctx, handle: &str, title: &str, why: &s
     page(br, title, &b)
 }
 
+/// A managed account's setup link, opened on its device: saves a passkey.
+/// The form is [`passkey_signup`]'s, for the same script.
+pub fn managed_setup(br: &Brand, action: &str, did: &str, secret: &str, f: &PasskeySignup) -> String {
+    let mut b = format!(
+        "<h1>Set up this device</h1><p>This device will save a passkey for <b>@{}</b>. Apps here can then sign in as it, \
+unlocked with this device's PIN, fingerprint or face.</p>\
+<p class=\"hint\">Use the device the account will be used on. The link works once.</p>",
+        e(f.handle)
+    );
+    if let Some(err) = f.error {
+        b.push_str(&format!("<p class=\"err\" role=\"alert\">{}</p>", e(err)));
+    }
+    b.push_str(&format!(
+        "<form method=\"post\" action=\"{}\" id=\"pkc\" data-rp=\"{}\" data-challenge=\"{}\" data-user=\"{}\" data-name=\"{}\" data-algs=\"{}\">\
+<input type=\"hidden\" name=\"id\" value=\"{}\"><input type=\"hidden\" name=\"t\" value=\"{}\">\
+<input type=\"hidden\" name=\"method\" value=\"\"><input type=\"hidden\" name=\"cred_id\"><input type=\"hidden\" name=\"client_data\">\
+<input type=\"hidden\" name=\"attestation\"><input type=\"hidden\" name=\"transports\"><input type=\"hidden\" name=\"rk\">\
+<button type=\"button\" id=\"pkc-go\" class=\"primary wide\" hidden>Save a passkey</button>\
+<p class=\"err\" id=\"pkc-err\" role=\"alert\" hidden>No passkey was saved. Try again.</p>\
+<p class=\"err\" id=\"pkc-no\" hidden>This browser can't save a passkey here. Open the link in another browser on this device.</p>\
+<noscript><p class=\"err\">Saving a passkey needs JavaScript.</p></noscript></form>",
+        e(action),
+        e(f.rp_id),
+        e(f.challenge),
+        e(f.user_id),
+        e(f.handle),
+        e(f.algs),
+        e(did),
+        e(secret),
+    ));
+    page_with_script(br, "Set up this device", &b, SIGNUP_JS)
+}
+
+pub fn managed_setup_done(br: &Brand, handle: &str) -> String {
+    let b = format!(
+        "<h1>This device is ready</h1><p>To use an app as <b>@{}</b>, open it, choose to sign in, and pick \
+<b>Sign in with a passkey</b>.</p><p class=\"muted\">You can close this page.</p>",
+        e(handle)
+    );
+    page(br, "This device is ready", &b)
+}
+
 /// `prompt=create` with `--groups`, for a request that asks to act as a
 /// group: `creator` (did, handle), signed in here, makes a group and is its
 /// first admin. The group's handle is a name under `domain` or a full handle.

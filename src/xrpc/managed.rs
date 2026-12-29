@@ -42,6 +42,18 @@ const APPROVED: &str = "managed";
 const MAX_BLOCKED: usize = 200;
 const MAX_APPS: usize = 200;
 
+/// Methods run on the node holding the account in their `account` input
+/// (`crate::forward`), whoever calls: it changes there.
+pub const ACCOUNT_ROUTED: [&str; 7] = [
+    "vlpds.account.setManaged",
+    "vlpds.account.getManagedAccount",
+    "vlpds.account.setManagedApp",
+    "vlpds.account.setManagedBlocked",
+    "vlpds.account.createManagedSetupLink",
+    "vlpds.account.revokeManagedSetupLink",
+    "vlpds.account.removeManagedPasskey",
+];
+
 pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/xrpc/vlpds.account.setManaged", post(set_managed))
@@ -278,11 +290,15 @@ where
     Ok(a)
 }
 
+pub(super) fn need_managed(a: &Account) -> XResult<()> {
+    is_managed(a).then_some(()).ok_or_else(not_managed)
+}
+
 fn not_managed() -> XrpcError {
     XrpcError::bad("NotManaged", "not a managed account")
 }
 
-fn enabled(app: &App) -> XResult<()> {
+pub(super) fn enabled(app: &App) -> XResult<()> {
     match app.config.managed_accounts {
         true => Ok(()),
         false => Err(XrpcError {
@@ -319,7 +335,7 @@ pub(super) async fn need_approved(app: &App, controller: &str) -> XResult<()> {
 /// The caller as a controller of `account` with full access: its own full
 /// session, or (a controller elsewhere) one that signed in at its server.
 /// A service JWT isn't enough: any app password there can mint one.
-async fn controlled_account(app: &App, caller: &Caller, account: &str) -> XResult<(String, Account)> {
+pub(super) async fn controlled_account(app: &App, caller: &Caller, account: &str) -> XResult<(String, Account)> {
     let controller = match caller {
         Caller::Local(creds) => super::server::full_access(creds)?,
         Caller::RemoteOwner(did) => did.clone(),
@@ -342,13 +358,18 @@ async fn controlled_account(app: &App, caller: &Caller, account: &str) -> XResul
 
 /// Makes a controlled account managed, or an ordinary controlled account
 /// again. Managed, it loses its password (app passwords stop working on
-/// their own) and everything signed in to it ends.
+/// their own); either way its passkeys go and everything signed in to it
+/// ends.
 async fn switch(app: &App, a: &Account, managed: bool) -> XResult<Account> {
     if is_managed(a) == managed {
         return Ok(a.clone());
     }
     if managed && controllers(a).is_empty() {
         return Err(XrpcError::bad("InvalidRequest", "only a controlled account can be managed"));
+    }
+    if !managed {
+        // before the limits are lifted, so a failure leaves them on
+        super::managed_setup::clear(app, &a.did).await?;
     }
     let new = managed.then(|| new_policy(app));
     let out = super::server::update_account(app, &a.did, false, false, move |a| {
@@ -367,6 +388,8 @@ async fn switch(app: &App, a: &Account, managed: bool) -> XResult<Account> {
         // also ends its sessions and device sign-ins
         super::server::change_password_hashed(app, &a.did, String::new()).await?;
     }
+    // (again: a link opened while the rules were still on)
+    super::managed_setup::clear(app, &a.did).await?;
     super::server::revoke_everything(app, &a.did).await?;
     Ok(out)
 }
@@ -463,7 +486,7 @@ fn default_apps(app: &App) -> Vec<String> {
     v
 }
 
-fn view(app: &App, a: &Account) -> XResult<J> {
+pub(super) async fn view(app: &App, a: &Account) -> XResult<J> {
     let base = json!({"did": a.did, "handle": a.handle, "controllers": controllers(a)});
     let mut out = base;
     let Some(p) = policy(a)? else {
@@ -492,6 +515,7 @@ fn view(app: &App, a: &Account) -> XResult<J> {
     out["managed"] = json!(true);
     out["blocked"] = json!(p.blocked);
     out["apps"] = json!(apps);
+    (out["passkeys"], out["setupLink"]) = super::managed_setup::sign_in_view(app, &a.did).await?;
     Ok(out)
 }
 
@@ -509,7 +533,7 @@ async fn get_managed_account(
 ) -> XResult<Json<J>> {
     enabled(&app)?;
     let (_, a) = controlled_account(&app, &caller, &q.account).await?;
-    Ok(Json(view(&app, &a)?))
+    Ok(Json(view(&app, &a).await?))
 }
 
 #[derive(Deserialize)]
@@ -529,7 +553,7 @@ async fn set_managed(
         need_approved(&app, &controller).await?;
     }
     let a = switch(&app, &a, inp.managed).await?;
-    Ok(Json(view(&app, &a)?))
+    Ok(Json(view(&app, &a).await?))
 }
 
 #[derive(Deserialize)]
@@ -549,7 +573,7 @@ async fn set_managed_app(
     let rule = inp.app.check(&app).await?;
     let defaults = default_apps(&app);
     let a = apply(&app, &a.did, move |p| rule.put(&defaults, p)).await?;
-    Ok(Json(view(&app, &a)?))
+    Ok(Json(view(&app, &a).await?))
 }
 
 #[derive(Deserialize)]
@@ -567,7 +591,7 @@ async fn set_managed_blocked(
     enabled(&app)?;
     let (_, a) = controlled_account(&app, &caller, &inp.account).await?;
     let a = apply(&app, &a.did, move |p| set_blocked(p, inp.blocked)).await?;
-    Ok(Json(view(&app, &a)?))
+    Ok(Json(view(&app, &a).await?))
 }
 
 // --- vlpds.admin.* ---
@@ -583,7 +607,7 @@ async fn admin_get_managed_account(State(app): AppState, Auth(creds): Auth, Quer
     super::admin::require_admin(&creds)?;
     enabled(&app)?;
     let mut out = match super::server::account_if_exists(&app, &q.did).await? {
-        Some(a) => view(&app, &a)?,
+        Some(a) => view(&app, &a).await?,
         None => json!({"did": q.did, "managed": false}),
     };
     out["approved"] = json!(approved(&app, &q.did).await?);
@@ -633,7 +657,7 @@ async fn admin_update_managed_account(
     let detail = json!({"managed": inp.managed, "blocked": inp.blocked, "app": inp.app});
     let subject = SubjectRef::account(&a.did);
     audit(&app, &who, "managed.update", Some(&subject), reason.as_deref(), None, Some(detail)).await?;
-    Ok(Json(view(&app, &a)?))
+    Ok(Json(view(&app, &a).await?))
 }
 
 #[derive(Deserialize)]

@@ -90,6 +90,28 @@ each app at its next refresh, at most 15 minutes later.
 An app signed in before an entry was lifted for it gets it at its next refresh, unless its user
 unticked something on the consent screen: then at its next sign-in.
 
+## Signing in
+
+A managed account has no password. It signs in with a passkey, one for each device it uses:
+
+1. Its controller makes a **setup link** (`createManagedSetupLink`, with a name for the device) and
+   opens it on that device.
+2. The page there saves a passkey for the account, and the link is spent. The account isn't signed
+   in to anything yet.
+3. In an allowed app, the account's user picks "Sign in with a passkey".
+
+A link works once, for an hour, and a new one replaces it. Opening it changes nothing, so a link
+preview doesn't spend it. **Anyone who has the link can use it**: show it as a QR code or open it
+yourself rather than posting it. The controller is mailed when a passkey is added or removed.
+
+The passkey has to be one that signs in by itself, so the device needs a screen lock. Many devices
+sync passkeys to every device on the same Apple, Google or password manager account: set the
+account up on a device signed in as its own user, not on one that shares yours.
+
+`getManagedAccount` lists the passkeys. `removeManagedPasskey` removes one and signs out what it
+signed in to, for a lost device or one the account shouldn't use any more. Making the account
+unmanaged removes them all: they would sign in without limits.
+
 ## Sessions
 
 A managed account has the sessions of its apps, and nothing else: `createSession` answers
@@ -107,9 +129,14 @@ there for this server's account page). A service JWT or an app password isn't en
 
 - `vlpds.account.createControlledAccount { …, "managed": true }`
 - `vlpds.account.setManaged { account, managed }`: an existing controlled account, or back.
-- `vlpds.account.getManagedAccount?account=`: the rules, and each app with its access.
+- `vlpds.account.getManagedAccount?account=`: the rules, each app with its access, the passkeys,
+  and when the setup link expires, if there is one.
 - `vlpds.account.setManagedApp { account, clientId, access: "none" | "limited" | "full", allow? }`
 - `vlpds.account.setManagedBlocked { account, blocked }`: the whole list.
+- `vlpds.account.createManagedSetupLink { account, name? }`: `{ url, name, expiresAt }`. At most 10
+  a day for an account.
+- `vlpds.account.revokeManagedSetupLink { account }`
+- `vlpds.account.removeManagedPasskey { account, id }`
 
 The operator's, audited as `managed.update` and `managed.approval`:
 

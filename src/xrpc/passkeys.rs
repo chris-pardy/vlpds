@@ -351,7 +351,7 @@ pub fn routes() -> Router<Arc<App>> {
 
 const TRANSPORTS: [&str; 6] = ["usb", "nfc", "ble", "internal", "hybrid", "smart-card"];
 
-fn rfc3339(secs: u64) -> String {
+pub(super) fn rfc3339(secs: u64) -> String {
     chrono::DateTime::from_timestamp(secs as i64, 0)
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
         .unwrap_or_default()
@@ -379,7 +379,7 @@ pub(super) async fn check_password(app: &App, did: &str, password: &str) -> XRes
     Ok(acct)
 }
 
-fn clean_name(name: &str) -> XResult<String> {
+pub(super) fn clean_name(name: &str) -> XResult<String> {
     let n: String = name.trim().chars().filter(|c| !c.is_control()).collect();
     if n.is_empty() || n.chars().count() > MAX_NAME {
         return Err(bad("name: 1 to 64 characters"));
@@ -682,37 +682,7 @@ struct RemoveIn {
 async fn remove_passkey(State(app): AppState, Auth(creds): Auth, Json(inp): Json<RemoveIn>) -> XResult<Json<J>> {
     let did = owner(&creds)?;
     check_password(&app, &did, &inp.password).await?;
-    let gone = 'cas: {
-        let _g = crate::totp::lock(&did).await;
-        for _ in 0..CAS_ROUNDS {
-            let (mut p, raw) = load_raw(&app, &did).await?;
-            let i = p.creds.iter().position(|c| c.id == inp.id).ok_or_else(|| bad("No such passkey"))?;
-            let gone = p.creds.remove(i);
-            let mut conds = vec![Cond::eq(ROW, raw)];
-            let mut ops = vec![Op::put(ROW, (!p.creds.is_empty()).then(|| Bytes::from(to_json_bytes(&p))))];
-            // the last strong factor takes the recovery codes with it; TOTP
-            // read in this round and held to it, so a TOTP change racing
-            // this can't leave a factor without codes
-            let traw = app.get_private(&did, crate::totp::PRIVATE_NAME).await?;
-            let totp = traw
-                .as_deref()
-                .and_then(|v| serde_json::from_slice::<crate::totp::TotpState>(v).ok())
-                .is_some_and(|t| t.enabled());
-            conds.push(Cond::eq(crate::totp::PRIVATE_NAME, traw));
-            if p.creds.is_empty() && !totp {
-                let (_, mraw) = super::mfa::load_raw(&app, &did).await?;
-                let (mc, mop) = super::mfa::cas_parts(&super::mfa::Mfa::default(), mraw);
-                conds.push(mc);
-                ops.push(mop);
-            }
-            if app.private_cas(&did, conds, ops).await?.applied {
-                note_count(&app, &did, p.creds.len()).await;
-                break 'cas gone;
-            }
-        }
-        return Err(super::server::cas_conflict());
-    };
-    crate::metrics::PASSKEYS.with_label_values(&["removed"]).inc();
+    let gone = remove(&app, &did, &inp.id).await?;
     if inp.sign_out_everywhere {
         super::server::revoke_everything(&app, &did).await?;
     } else {
@@ -721,6 +691,40 @@ async fn remove_passkey(State(app): AppState, Auth(creds): Auth, Json(inp): Json
     security_mail(&app, &did, &format!("The passkey \u{201c}{}\u{201d} was removed from your account.", gone.name))
         .await;
     Ok(Json(json!({"signedOutEverywhere": inp.sign_out_everywhere})))
+}
+
+/// Removes the passkey (and the recovery codes, with the last strong
+/// factor), leaving what it signed in to the caller.
+pub(super) async fn remove(app: &App, did: &str, id: &str) -> XResult<Cred> {
+    let _g = crate::totp::lock(did).await;
+    for _ in 0..CAS_ROUNDS {
+        let (mut p, raw) = load_raw(app, did).await?;
+        let i = p.creds.iter().position(|c| c.id == id).ok_or_else(|| bad("No such passkey"))?;
+        let gone = p.creds.remove(i);
+        let mut conds = vec![Cond::eq(ROW, raw)];
+        let mut ops = vec![Op::put(ROW, (!p.creds.is_empty()).then(|| Bytes::from(to_json_bytes(&p))))];
+        // the last strong factor takes the recovery codes with it; TOTP
+        // read in this round and held to it, so a TOTP change racing
+        // this can't leave a factor without codes
+        let traw = app.get_private(did, crate::totp::PRIVATE_NAME).await?;
+        let totp = traw
+            .as_deref()
+            .and_then(|v| serde_json::from_slice::<crate::totp::TotpState>(v).ok())
+            .is_some_and(|t| t.enabled());
+        conds.push(Cond::eq(crate::totp::PRIVATE_NAME, traw));
+        if p.creds.is_empty() && !totp {
+            let (_, mraw) = super::mfa::load_raw(app, did).await?;
+            let (mc, mop) = super::mfa::cas_parts(&super::mfa::Mfa::default(), mraw);
+            conds.push(mc);
+            ops.push(mop);
+        }
+        if app.private_cas(did, conds, ops).await?.applied {
+            note_count(app, did, p.creds.len()).await;
+            crate::metrics::PASSKEYS.with_label_values(&["removed"]).inc();
+            return Ok(gone);
+        }
+    }
+    Err(super::server::cas_conflict())
 }
 
 // ---------------------------------------------------------------- the account page's sign-in
