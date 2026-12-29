@@ -11,6 +11,7 @@ import { cancelled, conditionalAvailable, didOfUserHandle, getPasskey, ipHost, p
 import { Overview } from './Overview'
 import { Profile } from './Profile'
 import { Characters, listCharacters, serverRunsCharacters, switchTo } from './Characters'
+import { ManagedHome, ManagedPage, serverRunsManaged } from './Managed'
 import { GroupPage, GroupsHome, serverRunsGroups } from './Groups'
 import { JoinLanding, LeavePage, NoticesOff } from './JoinPage'
 import { Identity } from './Identity'
@@ -26,6 +27,7 @@ const NAV = [
   { to: '/account', label: 'Overview' },
   { to: '/account/profile', label: 'Profile' },
   { to: '/account/characters', label: 'Characters', characters: true, owner: true },
+  { to: '/account/managed', label: 'Managed accounts', managed: true, owner: true },
   { to: '/account/identity', label: 'Handle and email' },
   { to: '/account/security', label: 'Security' },
   { to: '/account/repo', label: 'Repository' },
@@ -68,6 +70,7 @@ function SignedIn({ p }: { p: string }) {
   const s = useSession()!
   const spaces = useLoad(() => serverRunsSpaces(acall), [s.did]).data
   const characters = useLoad(serverRunsCharacters, []).data
+  const managed = useLoad(serverRunsManaged, []).data
   const groups = useLoad(serverRunsGroups, []).data
   const asCharacter = useActingAsCharacter()
   // an owner on another server has no account here: it works as one of its characters
@@ -98,6 +101,10 @@ function SignedIn({ p }: { p: string }) {
   if (p === '/account' || p === '/account/signup') page = <Overview />
   else if (p === '/account/profile') page = <Profile />
   else if (p === '/account/characters') page = asCharacter ? <Notice kind="warn">Characters have no characters of their own.</Notice> : <Characters />
+  else if (p.startsWith('/account/managed') && managed === undefined) page = <Loading />
+  else if (p.startsWith('/account/managed') && !managed) page = <Notice kind="warn">This server doesn't have managed accounts.</Notice>
+  else if (p === '/account/managed') page = <ManagedHome />
+  else if ((m = match('/account/managed/:did', p))) page = <ManagedPage key={m.did} did={m.did} />
   else if (p === '/account/identity') page = <Identity />
   else if (p === '/account/security') page = <Security />
   else if (p === '/account/repo') page = <Collections />
@@ -132,7 +139,7 @@ function SignedIn({ p }: { p: string }) {
             <span className="mono">{s.did}</span>
           </div>
           <nav aria-label="Account">
-            {NAV.filter((n) => (!n.spaces || spaces) && (!n.groups || groups) && (!n.characters || characters) && (!n.owner || !asCharacter)).map((n) => (
+            {NAV.filter((n) => (!n.spaces || spaces) && (!n.groups || groups) && (!n.characters || characters) && (!n.managed || managed) && (!n.owner || !asCharacter || (n.managed && remoteOwner))).map((n) => (
               <Link key={n.to} to={n.to} aria-current={current(n.to) ? 'page' : undefined}>
                 {asCharacter && n.to === '/account/identity' ? 'Handle' : n.label}
               </Link>
@@ -165,7 +172,7 @@ function AccountSwitcher({ path }: { path: string }) {
     await disconnect()
     await switchTo(did)
     // a character has no Characters page
-    if (did !== o.did && path.startsWith('/account/characters')) navigate('/account')
+    if (did !== o.did && (path.startsWith('/account/characters') || path.startsWith('/account/managed'))) navigate('/account')
   })
   if (!list.data || (chars.length === 0 && !o.remoteOwner)) return <strong>@{s.handle}</strong>
   return (
@@ -179,13 +186,20 @@ function AccountSwitcher({ path }: { path: string }) {
             <option value={o.did}>@{o.handle}</option>
           </optgroup>
         )}
-        <optgroup label="Your characters">
-          {chars.map((c) => (
-            <option key={c.did} value={c.did}>
-              @{c.handle}
-            </option>
-          ))}
-        </optgroup>
+        {[false, true].map((managed) => {
+          const group = chars.filter((c) => !!c.managed === managed)
+          return (
+            group.length > 0 && (
+              <optgroup key={String(managed)} label={managed ? 'Accounts you manage' : 'Your characters'}>
+                {group.map((c) => (
+                  <option key={c.did} value={c.did}>
+                    @{c.handle}
+                  </option>
+                ))}
+              </optgroup>
+            )
+          )
+        })}
       </select>
       <ErrorNotice error={sw.error || list.error} />
     </>

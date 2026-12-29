@@ -37,6 +37,7 @@ pub mod import_stream;
 pub mod internal;
 pub mod key_rotation;
 pub mod managed;
+mod managed_apps;
 mod managed_setup;
 pub mod mfa;
 pub mod moderation;
@@ -307,6 +308,7 @@ pub fn router(app: Arc<App>) -> Router {
                 .merge(server::routes())
                 .merge(controlled::routes())
                 .merge(managed::routes())
+                .merge(managed_apps::routes())
                 .merge(managed_setup::routes())
                 .merge(signin::routes())
                 .merge(passkeys::routes())

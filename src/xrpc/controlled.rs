@@ -332,6 +332,7 @@ async fn list_controlled_accounts(State(app): AppState, ControllerAuth(caller): 
     Ok(Json(json!({
         "accounts": accounts.iter().map(account_view).collect::<Vec<_>>(),
         "limit": max,
+        "mayManage": super::managed::approved(&app, &controller).await?,
     })))
 }
 

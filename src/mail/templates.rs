@@ -139,6 +139,16 @@ pub enum Email<'a> {
         /// Turns these mails off for this group.
         off_link: &'a str,
     },
+    /// A managed account's user asks for an app, to its controller (vlpds's
+    /// own, `--managed-accounts`). No token.
+    ManagedAsk {
+        /// The managed account.
+        handle: &'a str,
+        /// As the app names itself.
+        app: &'a str,
+        /// The account's page.
+        link: &'a str,
+    },
 }
 
 /// [`Email::SecurityChange`]'s purpose (mail budgets, metrics).
@@ -152,6 +162,9 @@ pub const GROUP_INVITE_PURPOSE: &str = "group_invite";
 
 /// [`Email::GroupNotice`]'s purpose.
 pub const GROUP_NOTICE_PURPOSE: &str = "group_notice";
+
+/// [`Email::ManagedAsk`]'s purpose.
+pub const MANAGED_ASK_PURPOSE: &str = "managed_ask";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
@@ -175,6 +188,7 @@ impl Email<'_> {
             Email::ConfirmSignup { .. } => SIGNUP_PURPOSE,
             Email::GroupInvite { .. } => GROUP_INVITE_PURPOSE,
             Email::GroupNotice { .. } => GROUP_NOTICE_PURPOSE,
+            Email::ManagedAsk { .. } => MANAGED_ASK_PURPOSE,
         }
     }
 
@@ -190,7 +204,8 @@ impl Email<'_> {
             Email::SignInAlert { .. }
             | Email::SecurityChange { .. }
             | Email::GroupInvite { .. }
-            | Email::GroupNotice { .. } => "",
+            | Email::GroupNotice { .. }
+            | Email::ManagedAsk { .. } => "",
         }
     }
 
@@ -208,6 +223,7 @@ impl Email<'_> {
             Email::ConfirmSignup { .. } => "Confirm Your Email to Create Your Account",
             Email::GroupInvite { .. } => "You're Invited to Join a Group",
             Email::GroupNotice { .. } => "Activity in Your Group",
+            Email::ManagedAsk { .. } => "An Account You Manage Asks for an App",
         }
     }
 
@@ -406,6 +422,22 @@ impl Email<'_> {
                     outro_style: "",
                     intro_txt: format!("There's something for you to answer in a group you help run. Open the group's page:\n{link}"),
                     outro_txt: format!("You get at most one of these an hour for each kind of activity in each group. To stop them for this group, turn these emails off: {off_link}"),
+                }
+            }
+            Email::ManagedAsk { handle, app, link } => {
+                details = Some(vec![format!("@{handle}"), app.to_string()]);
+                Slots {
+                    title: "An app to allow",
+                    preheader: format!("@{handle} asks for an app"),
+                    intro: format!(
+                        "An account you manage asks to use an app. The name is what the app calls itself. See what it would have access to, and allow it or not, on<!-- -->\n                      <a\n                        href='{}'\n                        style='color:{color};text-decoration:none;text-decoration-line:underline;font-size:16px;letter-spacing:0.25px'\n                        target='_blank'\n                      >the account&#x27;s page</a>.",
+                        esc(link)
+                    ),
+                    intro_style: PAD_RIGHT,
+                    outro: "Until you allow it, the account can&#x27;t sign in to it.".into(),
+                    outro_style: "",
+                    intro_txt: format!("An account you manage asks to use an app. The name is what the app calls itself. See what it would have access to, and allow it or not, on the account's page:\n{link}"),
+                    outro_txt: "Until you allow it, the account can't sign in to it.".into(),
                 }
             }
         };
@@ -793,6 +825,21 @@ mod tests {
         assert!(r.html.contains("href='https://pds.example.com/groups/notices?x=1&amp;y=2'"), "{}", r.html);
         assert!(r.text.contains("Garden Club\n@bob.test asked to join."), "{}", r.text);
         assert!(r.text.contains("turn these emails off: https://pds.example.com/groups/notices?x=1&y=2"), "{}", r.text);
+    }
+
+    #[test]
+    fn managed_ask() {
+        let e = Email::ManagedAsk {
+            handle: "kid.test",
+            app: "<b>Game</b>",
+            link: "https://pds.example.com/account/managed/did%3Aplc%3Ak",
+        };
+        assert_eq!((e.purpose(), e.token()), ("managed_ask", ""));
+        let r = e.render(&Branding::default(), URL);
+        assert_eq!(r.subject, "An Account You Manage Asks for an App");
+        assert!(!r.html.contains("{{") && !r.html.contains("<b>Game"), "{}", r.html);
+        assert!(r.html.contains("href='https://pds.example.com/account/managed/did%3Aplc%3Ak'"), "{}", r.html);
+        assert!(r.text.contains("@kid.test\n<b>Game</b>"), "{}", r.text);
     }
 
     #[test]

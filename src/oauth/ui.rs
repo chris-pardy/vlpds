@@ -1253,7 +1253,7 @@ pub fn consent(
             for r in g.withheld_rows {
                 let what = match r.summary.is_empty() {
                     true => e(&r.label),
-                    false => format!("<b>{}</b>: {}", e(&r.label), e(&r.summary)),
+                    false => format!("<span><b>{}</b>: {}</span>", e(&r.label), e(&r.summary)),
                 };
                 w.push_str(&format!("<li class=\"ig\">{what}</li>"));
             }
@@ -1315,12 +1315,21 @@ pub struct Limited<'a> {
 }
 
 /// A managed account can't sign in to this app: it isn't one of its apps,
-/// or needs what its rules can't give.
-pub fn managed_refused(br: &Brand, ctx: &Ctx, handle: &str, title: &str, why: &str) -> String {
+/// or needs what its rules can't give. `ask`: the account's DID, when its
+/// user can ask for the app.
+pub fn managed_refused(br: &Brand, ctx: &Ctx, handle: &str, title: &str, why: &str, ask: Option<&str>) -> String {
+    let button = match ask {
+        Some(did) => format!(
+            "<input type=\"hidden\" name=\"did\" value=\"{}\">\
+<button type=\"submit\" class=\"primary\" name=\"action\" value=\"ask\">Ask for this app</button>",
+            e(did)
+        ),
+        None => String::new(),
+    };
     let b = format!(
         "<h1>{}</h1>{}<p class=\"muted\">Signed in as <b>@{}</b></p><p>{}</p>\
 <form method=\"post\" action=\"/oauth/authorize/consent\">{}\
-<div class=\"row\"><button type=\"submit\" name=\"action\" value=\"deny\">Back to the app</button></div></form>",
+<div class=\"row\">{button}<button type=\"submit\" name=\"action\" value=\"deny\">Back to the app</button></div></form>",
         e(title),
         client_block(ctx),
         e(handle),
@@ -1330,13 +1339,27 @@ pub fn managed_refused(br: &Brand, ctx: &Ctx, handle: &str, title: &str, why: &s
     page(br, title, &b)
 }
 
+/// After "Ask for this app".
+pub fn managed_asked(br: &Brand, ctx: &Ctx, handle: &str) -> String {
+    let b = format!(
+        "<h1>You asked for this app</h1>{}<p>Whoever manages <b>@{}</b> can now allow it. Once they do, open the app and \
+sign in again.</p>\
+<form method=\"post\" action=\"/oauth/authorize/consent\">{}\
+<div class=\"row\"><button type=\"submit\" name=\"action\" value=\"deny\">Back to the app</button></div></form>",
+        client_block(ctx),
+        e(handle),
+        hidden(ctx),
+    );
+    page(br, "You asked for this app", &b)
+}
+
 /// A managed account's setup link, opened on its device: saves a passkey.
 /// The form is [`passkey_signup`]'s, for the same script.
 pub fn managed_setup(br: &Brand, action: &str, did: &str, secret: &str, f: &PasskeySignup) -> String {
     let mut b = format!(
         "<h1>Set up this device</h1><p>This device will save a passkey for <b>@{}</b>. Apps here can then sign in as it, \
 unlocked with this device's PIN, fingerprint or face.</p>\
-<p class=\"hint\">Use the device the account will be used on. The link works once.</p>",
+<p class=\"muted\">Use the device the account will be used on. The link works once.</p>",
         e(f.handle)
     );
     if let Some(err) = f.error {

@@ -44,7 +44,7 @@ const MAX_APPS: usize = 200;
 
 /// Methods run on the node holding the account in their `account` input
 /// (`crate::forward`), whoever calls: it changes there.
-pub const ACCOUNT_ROUTED: [&str; 7] = [
+pub const ACCOUNT_ROUTED: [&str; 9] = [
     "vlpds.account.setManaged",
     "vlpds.account.getManagedAccount",
     "vlpds.account.setManagedApp",
@@ -52,6 +52,8 @@ pub const ACCOUNT_ROUTED: [&str; 7] = [
     "vlpds.account.createManagedSetupLink",
     "vlpds.account.revokeManagedSetupLink",
     "vlpds.account.removeManagedPasskey",
+    "vlpds.account.previewManagedApp",
+    "vlpds.account.dismissManagedAsk",
 ];
 
 pub fn routes() -> Router<Arc<App>> {
@@ -191,6 +193,35 @@ pub(super) fn verdict(
         return Ok(Some(Verdict::NothingLeft));
     }
     Ok(Some(Verdict::Allowed(n)))
+}
+
+/// Whether an app asking for `scope` (concrete) could sign in if a controller
+/// gave it full access: no use asking for one that couldn't.
+pub(super) fn could_allow(app: &App, client: &Client, scope: &str) -> bool {
+    if !app.config.managed_accounts || client.loopback || is_own_page(app, client) {
+        return false;
+    }
+    let none = Blocked::default();
+    let n = narrow(scope, &Limits { ceiling: None, blocked: &none, management: false, generic: false });
+    n.grants_anything() || n.withheld.is_empty()
+}
+
+/// The account's blocked entries that something in `scope` (concrete) asks
+/// for.
+pub(super) fn touches(a: &Account, scope: &str) -> XResult<Vec<String>> {
+    let p = policy(a)?.unwrap_or_default();
+    let withheld = |blocked: &Blocked| {
+        narrow(scope, &Limits { ceiling: None, blocked, management: false, generic: false }).withheld
+    };
+    let without = withheld(&Blocked::default());
+    let mut out = Vec::new();
+    for e in &p.blocked {
+        let one = Blocked::new(parse_entries(std::slice::from_ref(e))?, vec![]);
+        if withheld(&one) != without {
+            out.push(e.clone());
+        }
+    }
+    Ok(out)
 }
 
 pub(super) const NOT_ALLOWED: &str = "This app isn't allowed on this account";
@@ -516,6 +547,7 @@ pub(super) async fn view(app: &App, a: &Account) -> XResult<J> {
     out["blocked"] = json!(p.blocked);
     out["apps"] = json!(apps);
     (out["passkeys"], out["setupLink"]) = super::managed_setup::sign_in_view(app, &a.did).await?;
+    out["asks"] = super::managed_apps::asks_view(app, &a.did).await?;
     Ok(out)
 }
 
@@ -572,7 +604,9 @@ async fn set_managed_app(
     let (_, a) = controlled_account(&app, &caller, &inp.account).await?;
     let rule = inp.app.check(&app).await?;
     let defaults = default_apps(&app);
+    let client_id = rule.client_id.clone();
     let a = apply(&app, &a.did, move |p| rule.put(&defaults, p)).await?;
+    super::managed_apps::answered(&app, &a.did, &client_id).await?;
     Ok(Json(view(&app, &a).await?))
 }
 

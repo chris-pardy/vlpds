@@ -1452,6 +1452,9 @@ async fn describe_server(State(app): AppState) -> Json<J> {
     if app.config.controlled_accounts {
         vl.insert("controlledAccounts".into(), json!(true));
     }
+    if app.config.managed_accounts {
+        vl.insert("managedAccounts".into(), json!(true));
+    }
     if app.config.require_email_confirmation {
         // sign up with vlpds.account.startSignup, not createAccount
         vl.insert("signupEmailConfirmation".into(), json!(true));

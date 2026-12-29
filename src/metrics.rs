@@ -394,6 +394,7 @@ pub fn init_counters() {
             "security_change",
             "group_invite",
             "group_notice",
+            "managed_ask",
         ] {
             for r in ["sent", "failed", "dropped"] {
                 crate::mail::MAIL_MESSAGES.with_label_values(&[r, purpose]);

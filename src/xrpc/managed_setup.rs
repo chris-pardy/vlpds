@@ -84,11 +84,17 @@ pub(super) async fn sign_in_view(app: &App, did: &str) -> XResult<(J, J)> {
     Ok((json!(keys), json!(link)))
 }
 
-/// Takes away the account's passkeys and any link to add one: they were for
+/// Takes away the account's passkeys, any link to add one, and what it asked
+/// for: they were for
 /// a managed account, and would sign in to an ordinary one without limits
 /// (or the other way round, were there before anyone managed it).
 pub(super) async fn clear(app: &App, did: &str) -> XResult<()> {
-    app.private_cas(did, vec![], vec![Op::put(ROW, None), Op::put(passkeys::ROW, None)]).await?;
+    app.private_cas(
+        did,
+        vec![],
+        vec![Op::put(ROW, None), Op::put(passkeys::ROW, None), Op::put(super::managed_apps::ROW, None)],
+    )
+    .await?;
     passkeys::note_count(app, did, 0).await;
     Ok(())
 }

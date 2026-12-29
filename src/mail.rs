@@ -8,7 +8,8 @@
 mod templates;
 
 pub use templates::{
-    html_to_text, Branding, Email, GROUP_INVITE_PURPOSE, GROUP_NOTICE_PURPOSE, SECURITY_PURPOSE, SIGNUP_PURPOSE,
+    html_to_text, Branding, Email, GROUP_INVITE_PURPOSE, GROUP_NOTICE_PURPOSE, MANAGED_ASK_PURPOSE, SECURITY_PURPOSE,
+    SIGNUP_PURPOSE,
 };
 
 use crate::xrpc::{Mail, Mailer};

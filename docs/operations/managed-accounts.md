@@ -30,6 +30,9 @@ A managed account is a [controlled account](controlled-accounts.md) that signs i
 Its controllers choose the apps it can use and what those apps can't do as it. The account can't
 change those rules, its controllers, its handle, its email or where it is hosted.
 
+A controller does all of this on the account page, under **Managed accounts**: it creates the
+account, allows apps, blocks things, and sets up the account's devices.
+
 ## Turning it on
 
 | Flag | Variable | |
@@ -75,6 +78,17 @@ A scope can say what it allows but not "everything except". So a grant of everyt
 `rpc:*`, every collection of a space) is withheld whole while something of its kind is blocked for
 the app. An app that only asks for such grants is refused, rather than signed in and unable to do
 anything.
+
+## Asking for an app
+
+The page that refuses an app has an **Ask for this app** button. The controller finds the ask on
+the account's page and is mailed about it (`managed_ask`, to the first controller with an address),
+once per app until it is answered by allowing or dismissing it. Up to 20 can wait. An app that
+wouldn't work even with full access has no such button.
+
+Before allowing an app the controller sees its name, the host it comes from, and which of the
+account's blocked entries it asks for, each with a tick to let the app through that one. The name
+is only what the app calls itself; the host is what identifies it.
 
 ## How it's applied
 
@@ -130,13 +144,19 @@ there for this server's account page). A service JWT or an app password isn't en
 - `vlpds.account.createControlledAccount { …, "managed": true }`
 - `vlpds.account.setManaged { account, managed }`: an existing controlled account, or back.
 - `vlpds.account.getManagedAccount?account=`: the rules, each app with its access, the passkeys,
-  and when the setup link expires, if there is one.
+  the apps asked for, and when the setup link expires, if there is one.
 - `vlpds.account.setManagedApp { account, clientId, access: "none" | "limited" | "full", allow? }`
 - `vlpds.account.setManagedBlocked { account, blocked }`: the whole list.
+- `vlpds.account.previewManagedApp?account=&clientId=`: `{ name, url, asksFor, wantsEverything,
+  worksWithFullAccess }`, where `asksFor` is the part of the blocked list the app asks for.
+- `vlpds.account.dismissManagedAsk { account, clientId }`
 - `vlpds.account.createManagedSetupLink { account, name? }`: `{ url, name, expiresAt }`. At most 10
   a day for an account.
 - `vlpds.account.revokeManagedSetupLink { account }`
 - `vlpds.account.removeManagedPasskey { account, id }`
+
+`describeServer` has `vlpds.managedAccounts` when they're on, and `listControlledAccounts` says
+which accounts are `managed` and whether the caller may have them (`mayManage`).
 
 The operator's, audited as `managed.update` and `managed.approval`:
 

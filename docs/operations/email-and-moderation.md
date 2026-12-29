@@ -106,6 +106,7 @@ plus HTML (`multipart/alternative`), its own sign-in alert in the same layout, a
 | Sign-in settings change | Your Account's Sign-in Settings Changed | `security_change` | a passkey added, renamed, removed or refused as a copy, new recovery codes, TOTP turned on or off, or the operator's second-factor reset (vlpds's own, see [Passkeys](../oauth-2fa.md#passkeys)) |
 | Group invite | You're Invited to Join a Group | `group_invite` | a member inviting an address to a group (`--groups`, see [Groups](groups.md#invites-by-email)) |
 | Group notice | Activity in Your Group | `group_notice` | a join request or a report in a group, to the members who answer them (`--groups`, see [Groups](groups.md#email-notices)) |
+| Managed ask | An Account You Manage Asks for an App | `managed_ask` | a managed account's user asking for an app, to its first controller with an address (`--managed-accounts`, see [Managed accounts](managed-accounts.md#asking-for-an-app)); once per app until it's answered |
 | Moderation | the moderator's subject | `admin` | admin `sendEmail` |
 
 ### Mail budgets

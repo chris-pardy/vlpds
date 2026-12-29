@@ -8,10 +8,10 @@ import { call, getOwnerSession, ocall, setActing } from '../../lib/xrpc'
 // Controlled accounts (--controlled-accounts): accounts this one controls, with no password
 // or email of their own, such as a game's characters.
 
-export type Character = { did: string; handle: string; controllers: string[]; createdAt: string; active: boolean }
+export type Character = { did: string; handle: string; controllers: string[]; createdAt: string; active: boolean; managed?: boolean }
 
-/** The signed-in account's characters, whichever account is active. */
-export function listCharacters(): Promise<{ accounts: Character[]; limit: number }> {
+/** The signed-in account's characters and managed accounts, whichever account is active. */
+export function listCharacters(): Promise<{ accounts: Character[]; limit: number; mayManage?: boolean }> {
   return ocall('vlpds.account.listControlledAccounts')
 }
 
@@ -58,9 +58,11 @@ export function Characters() {
     await switchTo(did)
     navigate('/account/profile')
   })
-  const accounts = list.data?.accounts ?? []
+  // managed ones have a page of their own (Managed.tsx), but count towards the limit
+  const all = list.data?.accounts ?? []
+  const accounts = all.filter((a) => !a.managed)
   const limit = list.data?.limit ?? 0
-  const full = limit > 0 && accounts.length >= limit
+  const full = limit > 0 && all.length >= limit
   return (
     <>
       <PageHead
@@ -107,7 +109,7 @@ export function Characters() {
         {created && <Notice kind="ok">@{created} created.</Notice>}
         <ErrorNotice error={create.error} />
         {full ? (
-          <Notice kind="warn">You have {accounts.length} characters, this server's limit. Ask its operator for more.</Notice>
+          <Notice kind="warn">You have {all.length} characters and managed accounts, this server's limit. Ask its operator for more.</Notice>
         ) : (
           <form onSubmit={submit} className="stack">
             <Field label="Handle" hint="A full handle on this server, e.g. goblin-rider.cavu.social">

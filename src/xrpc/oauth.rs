@@ -1299,37 +1299,102 @@ async fn consent_step(app: &App, mut flow: Flow, did: &str) -> Response {
     flow.page(app, body)
 }
 
-/// What a managed account's rules leave of the request (None: any other
-/// account), or the page that says it can't sign in to this app.
-async fn managed_request(app: &App, flow: &Flow, acct: &Account) -> Result<Option<Narrowed>, Box<Response>> {
-    use super::managed::{self, Verdict};
-    if !managed::is_managed(acct) {
-        return Ok(None);
-    }
-    let scope = &flow.req.params.scope;
+/// `scope` as a token of `did` would carry it: permission sets expanded,
+/// `self` resolved.
+pub(super) async fn concrete_scope(app: &App, scope: &str, did: &str) -> String {
     let sets = lexicon::resolved(&lexicon::permission_sets_for_scope(app, scope).await);
     let collections = match app.config.spaces {
         true => space_collections(&space_names(app, scope, &sets, false).await),
         false => Default::default(),
     };
-    let scope = lexicon::concrete(scope, &sets, &collections, &acct.did, app.config.spaces);
-    let (title, why) = match managed::verdict(app, acct, &flow.client, flow.req.controller.is_some(), &scope) {
-        Ok(None) => return Ok(None),
-        Ok(Some(Verdict::Allowed(n))) => return Ok(Some(n)),
-        Ok(Some(Verdict::NotAllowed)) => {
-            (managed::NOT_ALLOWED, "This is a managed account. Whoever manages it chooses the apps it can use.")
-        }
-        Ok(Some(Verdict::NothingLeft)) => {
-            (managed::NOTHING_LEFT, "This app asks for more access than a managed account can give an app.")
-        }
-        Err(e) => return Err(Box::new(server_error_page(app, "Authorization failed", &e.message))),
+    lexicon::concrete(scope, &sets, &collections, did, app.config.spaces)
+}
+
+/// What a managed account's rules leave of the request (None: any other
+/// account), or the page that says it can't sign in to this app.
+async fn managed_request(app: &App, flow: &Flow, acct: &Account) -> Result<Option<Narrowed>, Box<Response>> {
+    match managed_refusal(app, flow, acct).await {
+        Ok(Ok(n)) => Ok(n),
+        Ok(Err(r)) => Err(Box::new(managed_page(app, flow, acct, r))),
+        Err(e) => Err(Box::new(server_error_page(app, "Authorization failed", &e.message))),
+    }
+}
+
+/// Why a managed account can't sign in to the app, as its page says it.
+struct ManagedRefusal {
+    title: &'static str,
+    why: &'static str,
+    /// Its user can ask for the app.
+    ask: bool,
+}
+
+async fn managed_refusal(app: &App, flow: &Flow, acct: &Account) -> XResult<Result<Option<Narrowed>, ManagedRefusal>> {
+    use super::managed::{self, Verdict, NOTHING_LEFT, NOT_ALLOWED};
+    if !managed::is_managed(acct) {
+        return Ok(Ok(None));
+    }
+    let scope = concrete_scope(app, &flow.req.params.scope, &acct.did).await;
+    let by_controller = flow.req.controller.is_some();
+    let v = match managed::verdict(app, acct, &flow.client, by_controller, &scope)? {
+        None => return Ok(Ok(None)),
+        Some(Verdict::Allowed(n)) => return Ok(Ok(Some(n))),
+        Some(v) => v,
     };
-    let csrf = flow.csrf(app);
-    let name = server_name(app);
-    let body = ui::managed_refused(&app.config.brand, &flow.ctx(&csrf, &name), &acct.handle, title, why);
-    let mut r = flow.page(app, body);
-    *r.status_mut() = StatusCode::FORBIDDEN;
-    Err(Box::new(r))
+    let could = managed::could_allow(app, &flow.client, &scope);
+    let refusal = |title, why| ManagedRefusal { title, why, ask: could && !by_controller };
+    Ok(Err(match v {
+        _ if by_controller && could => refusal(
+            NOT_ALLOWED,
+            "You manage this account: allow the app on the account's page first, then sign in again.",
+        ),
+        // allowing it wouldn't help
+        Verdict::NotAllowed if !could && !flow.client.loopback && app.config.managed_accounts => {
+            refusal(NOTHING_LEFT, "This app asks for more access than a managed account can give an app.")
+        }
+        Verdict::NothingLeft if !could => {
+            refusal(NOTHING_LEFT, "This app asks for more access than a managed account can give an app.")
+        }
+        Verdict::NothingLeft => refusal(
+            NOTHING_LEFT,
+            "Everything this app asks for is blocked for this account. Whoever manages it can change that.",
+        ),
+        _ => refusal(NOT_ALLOWED, "This is a managed account. Whoever manages it chooses the apps it can use."),
+    }))
+}
+
+fn managed_page(app: &App, flow: &Flow, acct: &Account, r: ManagedRefusal) -> Response {
+    let (csrf, name) = (flow.csrf(app), server_name(app));
+    let ask = r.ask.then_some(acct.did.as_str());
+    let body = ui::managed_refused(&app.config.brand, &flow.ctx(&csrf, &name), &acct.handle, r.title, r.why, ask);
+    let mut p = flow.page(app, body);
+    *p.status_mut() = StatusCode::FORBIDDEN;
+    p
+}
+
+/// The refusal page's "Ask for this app".
+async fn managed_ask(app: &App, flow: &Flow, did: &str) -> Response {
+    let failed = |e: XrpcError| match e.status.is_server_error() {
+        true => server_error_page(app, "Couldn't ask", &e.message),
+        false => error_page(app, StatusCode::BAD_REQUEST, "Couldn't ask", &e.message),
+    };
+    let acct = match account_any(app, did).await {
+        Ok(a) => a,
+        Err(e) => return server_error_page(app, "Couldn't ask", &e.message),
+    };
+    match managed_refusal(app, flow, &acct).await {
+        Ok(Err(r)) if r.ask => {}
+        Ok(Err(r)) => return managed_page(app, flow, &acct, r),
+        Ok(Ok(_)) => {
+            return error_page(app, StatusCode::OK, "It's allowed now", "Go back to the app and sign in again.");
+        }
+        Err(e) => return failed(e),
+    }
+    let app_name = client_name(&flow.client);
+    if let Err(e) = super::managed_apps::ask(app, &acct, &flow.client, &app_name).await {
+        return failed(e);
+    }
+    let (csrf, name) = (flow.csrf(app), server_name(app));
+    flow.page(app, ui::managed_asked(&app.config.brand, &flow.ctx(&csrf, &name), &acct.handle))
 }
 
 fn not_a_member(app: &App, group_handle: &str) -> Response {
@@ -3358,7 +3423,7 @@ async fn no_account_for_hint(app: &App, hint: &str, hinted: bool) -> Option<Stri
 
 /// The app as the confirmation page names it: its metadata's `client_name`,
 /// else its client_id's host (the page shows the client_id too).
-fn client_name(client: &Client) -> String {
+pub(super) fn client_name(client: &Client) -> String {
     if client.loopback {
         return "A development app".into();
     }
@@ -3512,7 +3577,8 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
         Ok(x) => x,
         Err(r) => return r,
     };
-    if f.get("action").map(String::as_str) != Some("allow") {
+    let action = f.get("action").map(String::as_str);
+    if !matches!(action, Some("allow" | "ask")) {
         crate::metrics::OAUTH_CONSENTS.with_label_values(&["denied"]).inc();
         let _ = store::put_request(&app, &flow.id, None).await;
         return redirect_error(&app, &flow.req.params, "access_denied", "Access denied");
@@ -3536,6 +3602,9 @@ async fn authorize_consent(State(app): AppState, headers: HeaderMap, body: AxByt
     };
     if !allowed {
         return login_page(&app, &flow, "", Some("Please sign in again"), StatusCode::UNAUTHORIZED);
+    }
+    if action == Some("ask") {
+        return managed_ask(&app, &flow, &did).await;
     }
     let mut flow = flow;
     // a group's: what the member's roles grant now, of which the ticked rows

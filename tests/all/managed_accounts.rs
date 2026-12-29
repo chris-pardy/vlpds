@@ -633,3 +633,88 @@ async fn rules_and_setup_work_from_any_node() {
         }
     }
 }
+
+// ---------------------------------------------------------------- asking for an app
+
+async fn view_of(s: &Srv, parent: &Account, kid: &Account) -> J {
+    let nsid = format!("vlpds.account.getManagedAccount?account={}", kid.did);
+    s.bearer(&parent.jwt, &nsid, false, None).await.1
+}
+
+async fn preview(s: &Srv, who: &Account, kid: &Account, id: &str) -> (u16, J) {
+    let q = |v: &str| v.replace('%', "%25").replace(':', "%3A").replace('/', "%2F").replace('?', "%3F");
+    let nsid = format!("vlpds.account.previewManagedApp?account={}&clientId={}", kid.did, q(id));
+    s.bearer(&who.jwt, &nsid, false, None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_account_asks_for_an_app_and_its_controller_answers() {
+    let s = server(|_| {}).await;
+    let parent = create_account(&s, "parent").await;
+    let stranger = create_account(&s, "stranger").await;
+    let kid = managed(&s, &parent).await;
+    let id = web_app(BOTH).await;
+    let key = DpopKey::new();
+    let f = flow(&id, BOTH, &key);
+    let ask = async |b: &mut Browser, ru: &str, html: &str, did: &str| {
+        let form = [("request_uri", ru), ("csrf", &csrf_of(html)), ("did", did), ("action", "ask")];
+        b.post(&s, "/oauth/authorize/consent", &form).await
+    };
+
+    // twice is one ask
+    for _ in 0..2 {
+        let (mut b, ru, (st, _, html)) = sign_in(&s, &f, &kid).await;
+        assert!(st == 403 && html.contains("Ask for this app"), "{html}");
+        // only as the account signed in here
+        assert_eq!(ask(&mut b, &ru, &html, &stranger.did).await.0, 401);
+        let (st, _, page) = ask(&mut b, &ru, &html, &kid.did).await;
+        assert!(st == 200 && page.contains("You asked for this app"), "{page}");
+        // and it ends back at the app
+        let form = [("request_uri", ru.as_str()), ("csrf", &csrf_of(&page)), ("action", "deny")];
+        assert_eq!(b.post(&s, "/oauth/authorize/consent", &form).await.0, 303);
+    }
+    let v = view_of(&s, &parent, &kid).await;
+    assert_eq!(v["asks"].as_array().unwrap().len(), 1, "{v}");
+    let asked_by_mail = async || {
+        let q = format!("{}/xrpc/vlpds.admin.getDevMail?email=parent@example.com", s.base);
+        let r = s.http.get(q).basic_auth("admin", Some("t0ken")).send().await.unwrap();
+        let j: J = r.json().await.unwrap();
+        let all = j["messages"].as_array().cloned().unwrap_or_default();
+        all.iter().filter(|m| m["purpose"] == "managed_ask").count()
+    };
+    assert_eq!(asked_by_mail().await, 1);
+    assert_eq!((&v["asks"][0]["clientId"], &v["asks"][0]["name"]), (&json!(id), &json!("Test Game")));
+
+    // what the controller is shown: only what the app asks for
+    let (st, p) = preview(&s, &parent, &kid, &id).await;
+    assert_eq!(st, 200, "{p}");
+    assert_eq!((&p["name"], &p["asksFor"]), (&json!("Test Game"), &json!([POST])), "{p}");
+    assert_eq!((&p["wantsEverything"], &p["worksWithFullAccess"]), (&json!(false), &json!(true)));
+    assert_eq!(preview(&s, &stranger, &kid, &id).await.0, 400);
+
+    // dismissed, asked again, allowed: answered either way
+    let body = json!({"account": kid.did, "clientId": id});
+    assert_eq!(call(&s, &stranger, "vlpds.account.dismissManagedAsk", body.clone()).await.0, 400);
+    assert_eq!(ok(&s, &parent, "vlpds.account.dismissManagedAsk", body).await["asks"], json!([]));
+    let (mut b, ru, (_, _, html)) = sign_in(&s, &f, &kid).await;
+    assert_eq!(ask(&mut b, &ru, &html, &kid.did).await.0, 200);
+    assert_eq!(set_app(&s, &parent, &kid, &id, "limited", &[]).await["asks"], json!([]));
+    // the page it was asked on says so
+    let (_, _, page) = ask(&mut b, &ru, &html, &kid.did).await;
+    assert!(page.contains("allowed now"), "{page}");
+    assert_eq!(sign_in(&s, &f, &kid).await.2 .0, 200);
+
+    // nothing to ask for where allowing it wouldn't help
+    let wide = "atproto transition:generic";
+    let id = web_app(wide).await;
+    let (mut b, ru, (st, _, html)) = sign_in(&s, &flow(&id, wide, &key), &kid).await;
+    assert!(st == 403 && !html.contains("Ask for this app"), "{html}");
+    assert_eq!(ask(&mut b, &ru, &html, &kid.did).await.0, 403);
+    assert_eq!(view_of(&s, &parent, &kid).await["asks"], json!([]));
+    let (_, p) = preview(&s, &parent, &kid, &id).await;
+    assert_eq!((&p["wantsEverything"], &p["worksWithFullAccess"]), (&json!(true), &json!(false)), "{p}");
+
+    // the account page knows who may have managed accounts
+    let j = s.bearer(&parent.jwt, "vlpds.account.listControlledAccounts", false, None).await.1;
+    assert_eq!((&j["mayManage"], &j["accounts"][0]["managed"]), (&json!(true), &json!(true)), "{j}");
+}
